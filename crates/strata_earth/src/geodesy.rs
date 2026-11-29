@@ -156,6 +156,103 @@ impl LocalFrame {
     }
 }
 
+/// Offsets `origin` by `(east_m, north_m, up_m)` in its local East-North-Up tangent frame.
+///
+/// Uses WGS84 normal-section curvature radii `(M, N)` and exact unit-normal rotation so
+/// local offsets stay sub-millimetre accurate while remaining pole- and antimeridian-safe
+/// with zero curvature height drift.
+pub fn offset_geodetic_enu_m(
+    origin: Geodetic,
+    east_m: f64,
+    north_m: f64,
+    up_m: f64,
+) -> Geodetic {
+    let base_lat = clamp_latitude(origin.lat_deg);
+    let base_lon = wrap_longitude(origin.lon_deg);
+    let target_h = origin.height_m + up_m;
+    let horiz_m = east_m.hypot(north_m);
+    if !horiz_m.is_finite() || horiz_m < 1e-12 {
+        return Geodetic::new(base_lat, base_lon, target_h);
+    }
+
+    let sin_lat = base_lat.to_radians().sin();
+    let denom = (1.0 - wgs84::E2 * sin_lat * sin_lat).max(1e-12);
+    let sqrt_denom = denom.sqrt();
+    let n_radius = (wgs84::A / sqrt_denom + origin.height_m).max(1.0);
+    let m_radius = (wgs84::A * (1.0 - wgs84::E2) / (denom * sqrt_denom) + origin.height_m).max(1.0);
+
+    let theta_e = east_m / n_radius;
+    let theta_n = north_m / m_radius;
+    let theta = theta_e.hypot(theta_n);
+    if !theta.is_finite() || theta < 1e-15 {
+        return Geodetic::new(base_lat, base_lon, target_h);
+    }
+    let ue = theta_e / theta;
+    let un = theta_n / theta;
+    let (sin_t, cos_t) = theta.sin_cos();
+
+    let frame = LocalFrame::at(base_lat, base_lon);
+    let tangent = frame.east.scale(ue).add(frame.north.scale(un));
+    let new_up = frame.up.scale(cos_t).add(tangent.scale(sin_t));
+    let len = new_up.length().max(1e-12);
+    let nz = (new_up.z / len).clamp(-1.0, 1.0);
+    let lat_deg = nz.asin().to_degrees();
+    let lon_deg = if (new_up.x * new_up.x + new_up.y * new_up.y) > 1e-24 {
+        new_up.y.atan2(new_up.x).to_degrees()
+    } else {
+        base_lon
+    };
+    Geodetic::new(clamp_latitude(lat_deg), wrap_longitude(lon_deg), target_h)
+}
+
+/// Computes local ENU displacement `[east_m, north_m, up_m]` from `origin` to `target`
+/// via exact WGS84 ECEF projection onto `LocalFrame::at(origin)`.
+pub fn geodetic_delta_enu_m(origin: Geodetic, target: Geodetic) -> [f64; 3] {
+    let o = geodetic_to_ecef(origin);
+    let t = geodetic_to_ecef(target);
+    let d = t.sub(o);
+    let frame = LocalFrame::at(origin.lat_deg, origin.lon_deg);
+    [d.dot(frame.east), d.dot(frame.north), d.dot(frame.up)]
+}
+
+/// Great-circle surface distance in metres between `a` and `b` using the Haversine formula
+/// on the WGS84 mean Earth radius.
+pub fn geodetic_distance_m(a: Geodetic, b: Geodetic) -> f64 {
+    const MEAN_WGS84_RADIUS_M: f64 = (2.0 * wgs84::A + wgs84::B) / 3.0;
+    let lat1 = a.lat_deg.to_radians();
+    let lat2 = b.lat_deg.to_radians();
+    let dlat = (b.lat_deg - a.lat_deg).to_radians();
+    let dlon = wrap_longitude(b.lon_deg - a.lon_deg).to_radians();
+    let sin_dlat = (dlat * 0.5).sin();
+    let sin_dlon = (dlon * 0.5).sin();
+    let h = (sin_dlat * sin_dlat + lat1.cos() * lat2.cos() * sin_dlon * sin_dlon).clamp(0.0, 1.0);
+    2.0 * MEAN_WGS84_RADIUS_M * h.sqrt().asin()
+}
+
+/// Initial forward compass bearing in degrees `[0.0, 360.0)` clockwise from true North
+/// (`0°` = North, `90°` = East, `180°` = South, `270°` = West).
+pub fn geodetic_bearing_deg(from: Geodetic, to: Geodetic) -> f64 {
+    let lat1 = from.lat_deg.to_radians();
+    let lat2 = to.lat_deg.to_radians();
+    let dlon = wrap_longitude(to.lon_deg - from.lon_deg).to_radians();
+    let y = dlon.sin() * lat2.cos();
+    let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos();
+    if !x.is_finite() || !y.is_finite() || (x.abs() < 1e-15 && y.abs() < 1e-15) {
+        return 0.0;
+    }
+    y.atan2(x).to_degrees().rem_euclid(360.0)
+}
+
+/// Converts a local horizontal ENU direction `(east, north)` into a compass heading in
+/// degrees `[0.0, 360.0)` clockwise from true North, matching [`crate::world::GeoOrientation`].
+#[inline]
+pub fn heading_deg_from_enu(east: f64, north: f64) -> f64 {
+    if !east.is_finite() || !north.is_finite() || (east.abs() < 1e-15 && north.abs() < 1e-15) {
+        return 0.0;
+    }
+    east.atan2(north).to_degrees().rem_euclid(360.0)
+}
+
 /// Camera control for the globe, expressed as a ground focus point plus a
 /// geodesic eye offset in the local frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -349,6 +446,58 @@ impl EarthCamera {
                 fov_y_deg: self.fov_y_deg,
                 near_m: near,
                 far_m: far.max(dist * 4.0 + 100_000.0),
+            };
+        }
+        if morph.flat_blend > 1e-6 {
+            let (anchor, frame) = project_morphed_point_and_frame(
+                self.focus.lat_deg,
+                self.focus.lon_deg,
+                self.focus.height_m,
+                morph,
+            );
+            let offset = |[e, n, u]: [f64; 3]| {
+                frame
+                    .east
+                    .scale(e)
+                    .add(frame.north.scale(n))
+                    .add(frame.up.scale(u))
+            };
+            let eye = anchor.add(offset(self.eye_offset_m));
+            let aim = anchor.add(offset(self.aim_offset_m));
+            let up = match up_override {
+                Some(u) if u.length() > 1e-6 => {
+                    // Re-express the ECEF up hint in the morphed tangent frame so the camera
+                    // orbit plane and horizon remain strictly co-planar with the 2.5D surface.
+                    let curved = LocalFrame::at(self.focus.lat_deg, self.focus.lon_deg);
+                    let u_norm = u.normalize();
+                    let mapped = frame
+                        .east
+                        .scale(u_norm.dot(curved.east))
+                        .add(frame.north.scale(u_norm.dot(curved.north)))
+                        .add(frame.up.scale(u_norm.dot(curved.up)));
+                    if mapped.length() > 1e-6 {
+                        mapped.normalize()
+                    } else {
+                        frame.up
+                    }
+                }
+                _ => frame.up,
+            };
+            let altitude = self.altitude_m();
+            let horizon = horizon_distance_m(altitude);
+            let height_above_focus = (altitude - self.focus.height_m.max(0.0))
+                .max(self.eye_offset_m[2])
+                .max(2.0);
+            let clearance = height_above_focus.min(self.eye_distance_m().max(2.0));
+            let (near, _) = depth_range(clearance, horizon, self.near_m);
+            let (_, far) = depth_range(altitude, horizon, self.near_m);
+            return CameraPlacement {
+                eye,
+                aim,
+                up,
+                fov_y_deg: self.fov_y_deg,
+                near_m: near,
+                far_m: far,
             };
         }
         self.placement_with_up(up_override)
@@ -2492,3 +2641,76 @@ pub fn build_tile_local_rtc_mesh_morphed(
         bounding_radius: max_r2.sqrt() as f32,
     }
 }
+
+#[cfg(test)]
+mod metric_tests {
+    use super::*;
+
+    #[test]
+    fn offset_and_delta_enu_roundtrip_mid_high_and_antimeridian() {
+        let origins = [
+            Geodetic::new(0.0, 0.0, 0.0),
+            Geodetic::new(37.7749, -122.4194, 25.0),
+            Geodetic::new(68.25, 179.995, 10.0),
+            Geodetic::new(-54.8, -179.995, 0.0),
+        ];
+        for origin in origins {
+            for (de, dn, du) in [
+                (150.0, 0.0, 0.0),
+                (0.0, -240.0, 0.0),
+                (180.0, 220.0, 12.5),
+                (-950.0, 420.0, -4.0),
+            ] {
+                let dst = offset_geodetic_enu_m(origin, de, dn, du);
+                assert!(
+                    dst.lon_deg >= -180.0 && dst.lon_deg <= 180.0,
+                    "longitude must stay wrapped: {}",
+                    dst.lon_deg
+                );
+                assert!(
+                    (dst.height_m - (origin.height_m + du)).abs() < 1e-9,
+                    "height_m must preserve vertical offset without curvature drift"
+                );
+                let delta = geodetic_delta_enu_m(origin, dst);
+                assert!(
+                    (delta[0] - de).abs() < 0.05 && (delta[1] - dn).abs() < 0.05,
+                    "ENU round-trip error too high at {:?}: expected ({de}, {dn}), got ({}, {})",
+                    origin,
+                    delta[0],
+                    delta[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn distance_bearing_and_heading_match_cardinal_conventions() {
+        let origin = Geodetic::new(35.0, 139.0, 0.0);
+        let cases = [
+            (0.0, 200.0, 0.0),
+            (200.0, 0.0, 90.0),
+            (0.0, -200.0, 180.0),
+            (-200.0, 0.0, 270.0),
+            (200.0, 200.0, 45.0),
+        ];
+        for (e, n, expected_deg) in cases {
+            assert!((heading_deg_from_enu(e, n) - expected_deg).abs() < 1e-9);
+            let dst = offset_geodetic_enu_m(origin, e, n, 0.0);
+            let d = geodetic_distance_m(origin, dst);
+            let expected_d = e.hypot(n);
+            assert!(
+                (d - expected_d).abs() < 1.0,
+                "distance mismatch: got {d}, expected {expected_d}"
+            );
+            let b = geodetic_bearing_deg(origin, dst);
+            let diff = ((b - expected_deg + 540.0).rem_euclid(360.0) - 180.0).abs();
+            assert!(
+                diff < 0.25,
+                "bearing mismatch: got {b}, expected {expected_deg}"
+            );
+        }
+        assert_eq!(geodetic_distance_m(origin, origin), 0.0);
+        assert_eq!(heading_deg_from_enu(0.0, 0.0), 0.0);
+    }
+}
+

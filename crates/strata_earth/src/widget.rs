@@ -513,9 +513,6 @@ impl EarthViewState {
         let tile_dirty = self.tile_ready.swap(false, Ordering::AcqRel);
         let label_dirty = self.label_ready.swap(false, Ordering::AcqRel);
         let trans_dirty = self.viewport.step_transition(dt_s);
-        let overlay_tick_dirty = self
-            .viewport
-            .step_dynamic_overlays(dt_s, !self.orbit.is_dragging());
 
         let is_2d = self.viewport.view_mode() == EarthViewMode::Mode2D;
         let vp_ref = &self.viewport;
@@ -525,6 +522,11 @@ impl EarthViewState {
 
         let camera_moving =
             host_loc_dirty || self.camera_sync_pending || orbit_dirty || trans_dirty;
+        let overlay_tick_dirty = self.viewport.step_dynamic_overlays_coalesced(
+            dt_s,
+            !self.orbit.is_dragging(),
+            camera_moving,
+        );
         if camera_moving {
             self.sync_camera();
         }
@@ -2654,5 +2656,40 @@ mod tests {
             "async tile refinement ready must return RepaintCanvas3D even when 2D labels are off"
         );
         assert_eq!(earth.step_frame(1.0 / 60.0), FrameOutcome::Unchanged);
+    }
+
+    #[test]
+    fn step_frame_during_active_motion_with_coastal_ocean_publishes_once_per_frame() {
+        let mut input = EarthInput::default();
+        input.surface_mode = crate::scene::SurfaceMode::QuadtreeLod;
+        input.layers.labels = false;
+        input.camera = crate::geodesy::EarthCamera {
+            focus: crate::geodesy::Geodetic::new(37.77, -122.65, 0.0),
+            eye_offset_m: [0.0, 0.0, 2_200.0],
+            ..Default::default()
+        };
+        input.ocean_waves = crate::scene::OceanWavesConfig::enabled().with_coastal_shoaling(true);
+        let earth = EarthView::new(&input, Box::new(MemoryTileSource::default()));
+        earth.with_state_mut(|st| {
+            st.orbit.jump_to(37.77, -122.65, 2_200.0, 0.0, 35.0);
+            st.sync_camera();
+            st.viewport.sync_now();
+            // Trigger smooth flight so orbit.step_damping() drives camera_moving == true.
+            st.fly_to(37.78, -122.64, Some(2_200.0));
+        });
+
+        let retained = earth.with_state(|st| st.viewport.retained_scene());
+        for _ in 0..8 {
+            let gen_before = retained.camera_generation();
+            let outcome = earth.step_frame(1.0 / 60.0);
+            let gen_after = retained.camera_generation();
+            assert_ne!(outcome, FrameOutcome::Unchanged);
+            assert_eq!(
+                gen_after - gen_before,
+                1,
+                "active camera motion with ocean waves must publish camera+ocean ONCE per step_frame, got {}",
+                gen_after - gen_before
+            );
+        }
     }
 }

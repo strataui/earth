@@ -513,13 +513,7 @@ impl EarthOrbitController {
         if is_2d {
             0.0
         } else {
-            let local_w =
-                1.0 - smoothstep(FULL_25D_PITCH_TAPER_START_M, LOCAL_TRANSITION_RANGE_M, self.range_m);
-            let mut h = normalize_deg(self.heading_deg);
-            if h > 180.0 {
-                h -= 360.0;
-            }
-            normalize_deg(h * local_w)
+            normalize_deg(self.heading_deg)
         }
     }
 
@@ -919,12 +913,7 @@ impl EarthOrbitController {
         let prev_tilt = self.tilt_deg;
         self.tilt_deg = (self.tilt_deg + d_tilt).clamp(0.0, max_t);
         let applied_tilt = self.tilt_deg - prev_tilt;
-        let local_w = if self.is_2d_hint {
-            0.0
-        } else {
-            1.0 - smoothstep(FULL_25D_PITCH_TAPER_START_M, LOCAL_TRANSITION_RANGE_M, self.range_m)
-        };
-        let d_heading = dx * 0.28 * local_w;
+        let d_heading = dx * 0.28;
         self.heading_deg = normalize_deg(self.heading_deg + d_heading);
         self.record_drag_sample_at(now, d_heading, applied_tilt);
         self.sync_dirs_from_geo();
@@ -1286,8 +1275,9 @@ impl EarthOrbitController {
             self.zoom_cursor_px = None;
         }
 
-        // 4. Smoothly transition pitch back to initial full-3D pitch (0°) when ascending
-        // from 2.5D into full 3D, and enforce strict ground collision safety.
+        // 4. Smoothly transition pitch (and heading in full 3D >= 250 km) back to initial
+        // full-3D north-up nadir orientation when ascending out of 2.5D, and enforce strict
+        // ground collision safety.
         if !is_2d {
             let max_t = Self::max_tilt_for_range(self.range_m);
             if self.tilt_deg > max_t {
@@ -1307,17 +1297,37 @@ impl EarthOrbitController {
                 self.sync_dirs_from_geo();
                 changed = true;
             }
-            let (mut cam, up_opt) = self.raw_camera_and_up(false, self.focus_ground_m);
-            let up_vec = up_opt.map(|u| DVec3::new(u[0], u[1], u[2]));
-            if Self::clamp_camera_with_sampler(&mut cam, up_vec, &ground_sampler) {
-                let dist = cam.eye_distance_m().max(MIN_RANGE_M);
-                let cos_t = (cam.eye_offset_m[2] / dist).clamp(-1.0, 1.0);
-                let safe_tilt = cos_t.acos().to_degrees().clamp(0.0, max_t);
-                if safe_tilt < self.tilt_deg - 1e-3 {
-                    self.tilt_deg = safe_tilt;
-                    self.orbit_vel_deg_s.1 = 0.0;
+            if self.range_m >= FULL_3D_PITCH_CUTOFF_M && !matches!(self.drag_action, Some(DragAction::OrbitTilt)) {
+                let dh = shortest_angle_delta_deg(self.heading_deg, 0.0);
+                if dh.abs() > 0.05 {
+                    self.orbit_vel_deg_s.0 = 0.0;
+                    let heading_alpha = 1.0 - (-9.0 * dt).exp();
+                    self.heading_deg = normalize_deg(self.heading_deg + dh * heading_alpha);
+                    if shortest_angle_delta_deg(self.heading_deg, 0.0).abs() < 0.05 {
+                        self.heading_deg = 0.0;
+                    }
                     self.sync_dirs_from_geo();
                     changed = true;
+                } else if self.heading_deg.abs() > 1e-9 {
+                    self.heading_deg = 0.0;
+                    self.orbit_vel_deg_s.0 = 0.0;
+                    self.sync_dirs_from_geo();
+                    changed = true;
+                }
+            }
+            if !matches!(self.drag_action, Some(DragAction::OrbitTilt)) {
+                let (mut cam, up_opt) = self.raw_camera_and_up(false, self.focus_ground_m);
+                let up_vec = up_opt.map(|u| DVec3::new(u[0], u[1], u[2]));
+                if Self::clamp_camera_with_sampler(&mut cam, up_vec, &ground_sampler) {
+                    let dist = cam.eye_distance_m().max(MIN_RANGE_M);
+                    let cos_t = (cam.eye_offset_m[2] / dist).clamp(-1.0, 1.0);
+                    let safe_tilt = cos_t.acos().to_degrees().clamp(0.0, max_t);
+                    if safe_tilt < self.tilt_deg - 1e-3 {
+                        self.tilt_deg = safe_tilt;
+                        self.orbit_vel_deg_s.1 = 0.0;
+                        self.sync_dirs_from_geo();
+                        changed = true;
+                    }
                 }
             }
         }
@@ -1990,5 +2000,183 @@ mod tests {
             dz_2d >= 0.45 && dz_2d <= 0.65,
             "one 2D wheel tick should advance ~0.5 Slippy zoom level, got {dz_2d}"
         );
+    }
+
+    #[test]
+    fn orbit_25d_horizontal_drag_traces_perfect_360_circle_at_all_25d_altitudes() {
+        use crate::geodesy::{
+            compute_seamless_25d_blend, project_morphed_point_and_frame,
+            retained_camera_uniforms_for_morph, stabilized_surface_morph, TileProjection,
+        };
+        use strata_render::scene3d::Background3D;
+
+        let vw = 1280.0;
+        let vh = 800.0;
+
+        // Test close tactical 2.5D, city 2.5D, former 40-180km wrap-teleport band, and 180-220km band.
+        for (range_m, tilt_deg) in [
+            (150.0, 55.0),
+            (4_000.0, 48.0),
+            (60_000.0, 50.0),
+            (110_000.0, 45.0),
+            (180_000.0, 18.0),
+            (220_000.0, 5.0),
+        ] {
+            let mut ctrl = EarthOrbitController::new();
+            ctrl.set_viewport_size(vw, vh);
+            // Deliberately pick an off-grid focus halfway across a 0.02-deg quantization cell
+            // so any curved-vs-morphed pivot drift is immediately exposed.
+            ctrl.jump_to(40.01, 29.01, range_m, 0.0, tilt_deg);
+
+            let t0 = Instant::now();
+            assert!(
+                ctrl.handle_mouse_down_at(2, 640.0, 400.0, t0),
+                "2.5D orbit must activate at range_m={range_m}"
+            );
+
+            let active_tilt = ctrl.tilt_deg;
+            let expected_horiz = range_m * active_tilt.to_radians().sin();
+            let expected_up = range_m * active_tilt.to_radians().cos();
+
+            // Sweep > 380 degrees horizontally in 10px steps (2.8 deg per step).
+            let dx_step = 10.0;
+            let expected_dh = dx_step * 0.28;
+            let mut prev_h = ctrl.effective_heading_deg(false);
+            let mut total_swept = 0.0;
+
+            for step in 1..=140 {
+                let x = 640.0 + (step as f64) * dx_step;
+                assert!(ctrl.handle_mouse_move_at(x, 400.0, t0 + Duration::from_millis(step * 8)));
+
+                let cur_h = ctrl.effective_heading_deg(false);
+                let step_dh = shortest_angle_delta_deg(prev_h, cur_h);
+                assert!(
+                    (step_dh - expected_dh).abs() < 1e-6,
+                    "2.5D orbit at range_m={range_m} jumped or slowed at heading={cur_h:.2}° (step_dh={step_dh:.4}°, expected={expected_dh:.4}°)"
+                );
+                total_swept += step_dh;
+                prev_h = cur_h;
+
+                // Verify exact circular geometry and dead-center projection of the morphed pivot.
+                let (cam, up_opt) = ctrl.to_camera_and_up(false, 120.0);
+                let flat_blend = compute_seamless_25d_blend(cam.altitude_m()) as f64;
+                let morph = stabilized_surface_morph(
+                    cam.focus,
+                    flat_blend,
+                    0.0,
+                    TileProjection::WebMercator,
+                );
+                let up_v = up_opt.map(|u| DVec3::new(u[0], u[1], u[2]));
+                let placement = cam.placement_for_morph(morph, up_v);
+                let (pivot_world, pivot_frame) = project_morphed_point_and_frame(
+                    cam.focus.lat_deg,
+                    cam.focus.lon_deg,
+                    cam.focus.height_m,
+                    morph,
+                );
+
+                // 1. Camera aim coincides with morphed terrain/3D object pivot (< 1e-6 m).
+                let aim_err_m = placement.aim.sub(pivot_world).length();
+                assert!(
+                    aim_err_m < 1e-6,
+                    "aim must match morphed focus pivot at range={range_m}, heading={cur_h:.1}°, err={aim_err_m}m"
+                );
+
+                // 2. Eye lies on an exact horizontal circle of radius `range*sin(tilt)` at height `range*cos(tilt)`.
+                let rel = placement.eye.sub(pivot_world);
+                let h_r = rel.dot(pivot_frame.east).hypot(rel.dot(pivot_frame.north));
+                let v_h = rel.dot(pivot_frame.up);
+                assert!(
+                    (h_r - expected_horiz).abs() < 1e-4 && (v_h - expected_up).abs() < 1e-4,
+                    "eye must trace an exact circle at range={range_m}, heading={cur_h:.1}°: got (r={h_r}, h={v_h}) vs ({expected_horiz}, {expected_up})"
+                );
+
+                // 3. Zero camera roll relative to the morphed terrain plane.
+                let fwd = placement.aim.sub(placement.eye).normalize();
+                let right = fwd.cross(placement.up).normalize();
+                assert!(
+                    right.dot(pivot_frame.up).abs() < 1e-6,
+                    "camera must have zero roll relative to 2.5D horizon at range={range_m}, heading={cur_h:.1}°"
+                );
+
+                // 4. Morphed pivot projects to exact screen center (NDC 0, 0).
+                let u = retained_camera_uniforms_for_morph(
+                    &cam,
+                    morph,
+                    up_v,
+                    vw,
+                    vh,
+                    [0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    [0.2; 3],
+                    Background3D::Transparent,
+                );
+                let rel_f32 = [
+                    (pivot_world.x - u.eye_ecef[0]) as f32,
+                    (pivot_world.y - u.eye_ecef[1]) as f32,
+                    (pivot_world.z - u.eye_ecef[2]) as f32,
+                    1.0f32,
+                ];
+                let vp = u.view_proj_rte;
+                let cx = vp[0][0] * rel_f32[0] + vp[1][0] * rel_f32[1] + vp[2][0] * rel_f32[2] + vp[3][0];
+                let cy = vp[0][1] * rel_f32[0] + vp[1][1] * rel_f32[1] + vp[2][1] * rel_f32[2] + vp[3][1];
+                let cw = vp[0][3] * rel_f32[0] + vp[1][3] * rel_f32[1] + vp[2][3] * rel_f32[2] + vp[3][3];
+                let px_err_x = (cx / cw) * (vw as f32 * 0.5);
+                let px_err_y = (cy / cw) * (vh as f32 * 0.5);
+                assert!(
+                    px_err_x.abs() < 0.05 && px_err_y.abs() < 0.05,
+                    "morphed pivot must stay pinned to screen center at range={range_m}, heading={cur_h:.1}°: err=({px_err_x:.3}, {px_err_y:.3})px"
+                );
+            }
+
+            assert!(
+                total_swept > 360.0,
+                "horizontal drag must complete a full 360° orbit at range_m={range_m}, swept {total_swept}°"
+            );
+            ctrl.handle_mouse_up_at(2, t0 + Duration::from_millis(1200));
+        }
+    }
+
+    #[test]
+    fn active_25d_orbit_over_uneven_ridge_glides_without_ratcheting_tilt_down() {
+        let mut ctrl = EarthOrbitController::new();
+        ctrl.set_viewport_size(1280.0, 800.0);
+        ctrl.jump_to(45.0, 6.0, 220.0, 0.0, 74.0);
+
+        // Tall ridge strictly on the south side of focus (lat < 44.9992); flat valley elsewhere.
+        let ridge_sampler = |lat: f64, _lon: f64| -> f64 {
+            if lat < 44.9992 {
+                1_200.0
+            } else {
+                1_000.0
+            }
+        };
+
+        let t0 = Instant::now();
+        assert!(ctrl.handle_mouse_down_at(2, 640.0, 400.0, t0));
+        // Step damping while eye sits over the south ridge (heading = 0°): eye must stay clear of
+        // terrain in to_camera_and_up_clamped, yet ctrl.tilt_deg must NOT ratchet down during drag.
+        ctrl.step_damping(1.0 / 60.0, false, ridge_sampler);
+        let (cam_ridge, up_ridge) = ctrl.to_camera_and_up_clamped(false, ridge_sampler);
+        let eye_geo = ecef_to_geodetic(
+            cam_ridge
+                .placement_with_up(up_ridge.map(|u| DVec3::new(u[0], u[1], u[2])))
+                .eye,
+        );
+        assert!(
+            eye_geo.height_m >= ridge_sampler(eye_geo.lat_deg, eye_geo.lon_deg) + GROUND_CLEARANCE_M - 0.5,
+            "clamped camera must remain clear of ridge during active orbit"
+        );
+        assert!(
+            (ctrl.tilt_deg - 74.0).abs() < 1e-6,
+            "active orbit drag must preserve target tilt over transient hills, got {}",
+            ctrl.tilt_deg
+        );
+
+        // Orbit 180° around to the flat north side: camera smoothly returns to exact 74° circle tilt.
+        ctrl.handle_mouse_move_at(640.0 + 180.0 / 0.28, 400.0, t0 + Duration::from_millis(50));
+        ctrl.step_damping(1.0 / 60.0, false, ridge_sampler);
+        assert!((ctrl.tilt_deg - 74.0).abs() < 1e-6);
+        ctrl.handle_mouse_up_at(2, t0 + Duration::from_millis(200));
     }
 }

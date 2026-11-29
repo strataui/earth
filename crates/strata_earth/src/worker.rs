@@ -13,8 +13,8 @@ use crate::gltf::WeatherConfig;
 use crate::plugins::{
     CachedPluginTexEntry, EarthDynamicOverlayContext, EarthOceanContext, EarthParticleContext,
     EarthPlugin, EarthPluginFrameContext, EarthPluginHooks, EarthPluginRegistry,
-    EarthTextureInjector, EarthTileBuildContext, EarthWorldBuildContext,
-    LoadedTileImagerySnapshot, OceanWavesPlugin, WeatherPlugin,
+    EarthTextureInjector, EarthTileBuildContext, EarthWorldBuildContext, IndexedTileImagery,
+    OceanWavesPlugin, WeatherPlugin,
 };
 use crate::precipitation::{
     AtmosphereSample, PrecipitationConfig, PrecipitationEvaluator, PrecipitationPlugin,
@@ -210,7 +210,12 @@ struct CachedTexEntry {
 #[derive(Clone)]
 pub(crate) struct GroundElevSnapshot {
     pub(crate) projection: TileProjection,
-    pub(crate) patches: Vec<(TileKey, Arc<TileElevation>)>,
+    /// Deterministically sorted by `(Reverse(level), x, y)` together with each tile's content hash.
+    pub(crate) patches: Vec<(TileKey, u64, Arc<TileElevation>)>,
+    /// O(1) tile lookup table mapping `TileKey -> index in patches`.
+    index: HashMap<TileKey, usize>,
+    /// Bitmask of zoom levels present in `patches` (`bit z` set for zoom level `z`).
+    level_mask: u32,
 }
 
 impl Default for GroundElevSnapshot {
@@ -218,63 +223,118 @@ impl Default for GroundElevSnapshot {
         Self {
             projection: TileProjection::WebMercator,
             patches: Vec::new(),
+            index: HashMap::new(),
+            level_mask: 0,
         }
     }
 }
 
-pub(crate) fn sample_tile_uv(
-    key: TileKey,
-    projection: TileProjection,
-    lat_deg: f64,
-    lon_norm: f64,
-) -> Option<(f32, f32)> {
-    let per_axis = key.tiles_per_axis() as f64;
+/// Maps longitude (degrees, arbitrary wrap) to normalized tile-grid X in `[0.0..=1.0]`.
+#[inline]
+pub(crate) fn tile_grid_x(lon_deg: f64) -> f64 {
+    let lon_norm = (lon_deg + 180.0).rem_euclid(360.0) - 180.0;
+    ((lon_norm + 180.0) / 360.0).clamp(0.0, 1.0)
+}
+
+/// Maps latitude (degrees) to normalized tile-grid Y in `[0.0..=1.0]` for `projection`.
+#[inline]
+pub(crate) fn tile_grid_y(projection: TileProjection, lat_deg: f64) -> f64 {
     match projection {
         TileProjection::WebMercator => {
-            let mx = ((lon_norm + 180.0) / 360.0).clamp(0.0, 1.0);
             let sin_lat = lat_deg.clamp(-85.05112878, 85.05112878).to_radians().sin();
-            let my = (0.5 - ((1.0 + sin_lat) / (1.0 - sin_lat)).ln() / (4.0 * std::f64::consts::PI))
-                .clamp(0.0, 1.0);
-            let tx = mx * per_axis - key.x as f64;
-            let ty = my * per_axis - key.y as f64;
-            if (0.0..=1.0).contains(&tx) && (0.0..=1.0).contains(&ty) {
-                Some((tx as f32, ty as f32))
-            } else {
-                None
-            }
+            (0.5 - ((1.0 + sin_lat) / (1.0 - sin_lat)).ln() / (4.0 * std::f64::consts::PI))
+                .clamp(0.0, 1.0)
         }
-        TileProjection::Geographic4326 => {
-            let bounds = tile_bounds(key);
-            if lon_norm >= bounds.lon0
-                && lon_norm <= bounds.lon1
-                && lat_deg >= bounds.lat0
-                && lat_deg <= bounds.lat1
-            {
-                let u = ((lon_norm - bounds.lon0) / (bounds.lon1 - bounds.lon0).max(1e-12)) as f32;
-                let v = ((bounds.lat1 - lat_deg) / (bounds.lat1 - bounds.lat0).max(1e-12)) as f32;
-                Some((u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
-            } else {
-                None
-            }
-        }
+        TileProjection::Geographic4326 => ((90.0 - lat_deg.clamp(-90.0, 90.0)) / 180.0).clamp(0.0, 1.0),
+    }
+}
+
+/// Evaluates local tile `(u, v)` from precomputed normalized tile-grid coordinates `(gx, gy)`.
+#[inline]
+pub(crate) fn sample_tile_uv_at_grid(key: TileKey, gx: f64, gy: f64) -> Option<(f32, f32)> {
+    let per_axis = key.tiles_per_axis() as f64;
+    let tx = gx * per_axis - key.x as f64;
+    let ty = gy * per_axis - key.y as f64;
+    if (0.0..=1.0).contains(&tx) && (0.0..=1.0).contains(&ty) {
+        Some((tx as f32, ty as f32))
+    } else {
+        None
     }
 }
 
 impl GroundElevSnapshot {
-    pub(crate) fn sample_elevation_m(&self, lat_deg: f64, lon_deg: f64) -> f64 {
-        let lon_norm = (lon_deg + 180.0).rem_euclid(360.0) - 180.0;
-        for (tile, elev) in &self.patches {
-            if let Some((u, v)) = sample_tile_uv(*tile, self.projection, lat_deg, lon_norm) {
-                return elev.sample_bilinear(u, v) as f64;
+    pub(crate) fn from_patches(
+        projection: TileProjection,
+        mut patches: Vec<(TileKey, u64, Arc<TileElevation>)>,
+    ) -> Self {
+        patches.sort_by_key(|(k, _, _)| (std::cmp::Reverse(k.level), k.x, k.y));
+        let mut index = HashMap::with_capacity(patches.len());
+        let mut level_mask = 0u32;
+        for (i, (key, _, _)) in patches.iter().enumerate() {
+            if key.level < 32 {
+                level_mask |= 1u32 << key.level;
+                index.entry(*key).or_insert(i);
+            }
+        }
+        Self {
+            projection,
+            patches,
+            index,
+            level_mask,
+        }
+    }
+
+    /// O(1) elevation lookup using precomputed normalized tile-grid coordinates `(gx, gy)`.
+    #[inline]
+    pub(crate) fn sample_elevation_at_grid_m(&self, gx: f64, gy: f64) -> f64 {
+        let mut mask = self.level_mask;
+        while mask != 0 {
+            let level = (31 - mask.leading_zeros()) as u8;
+            mask &= !(1u32 << level);
+            let per_axis_u32 = 1u32 << level;
+            let per_axis = per_axis_u32 as f64;
+            let fx = gx * per_axis;
+            let fy = gy * per_axis;
+            let tx = (fx.floor() as u32).min(per_axis_u32 - 1);
+            let ty = (fy.floor() as u32).min(per_axis_u32 - 1);
+            if let Some(&idx) = self.index.get(&TileKey::new(level, tx, ty)) {
+                let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                return self.patches[idx].2.sample_bilinear(u, v) as f64;
+            }
+            // Exact tile-edge boundary fallback matching inclusive `[0.0..=1.0]` UV membership.
+            let on_x_edge = tx > 0 && (fx - tx as f64) == 0.0;
+            let on_y_edge = ty > 0 && (fy - ty as f64) == 0.0;
+            if on_x_edge {
+                if let Some(&idx) = self.index.get(&TileKey::new(level, tx - 1, ty)) {
+                    let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                    return self.patches[idx].2.sample_bilinear(1.0, v) as f64;
+                }
+            }
+            if on_y_edge {
+                if let Some(&idx) = self.index.get(&TileKey::new(level, tx, ty - 1)) {
+                    let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                    return self.patches[idx].2.sample_bilinear(u, 1.0) as f64;
+                }
             }
         }
         0.0
+    }
+
+    #[inline]
+    pub(crate) fn sample_elevation_m(&self, lat_deg: f64, lon_deg: f64) -> f64 {
+        if self.level_mask == 0 {
+            return 0.0;
+        }
+        let gx = tile_grid_x(lon_deg);
+        let gy = tile_grid_y(self.projection, lat_deg);
+        self.sample_elevation_at_grid_m(gx, gy)
     }
 }
 
 fn record_frame_elevation(
     arc_cache: &mut HashMap<TileKey, (u64, Arc<TileElevation>)>,
-    frame_elevs: &mut HashMap<TileKey, Arc<TileElevation>>,
+    frame_elevs: &mut HashMap<TileKey, (u64, Arc<TileElevation>)>,
     elev_tile: TileKey,
     elev_hash: u64,
     elev: Option<&TileElevation>,
@@ -293,7 +353,7 @@ fn record_frame_elevation(
             created
         }
     };
-    frame_elevs.insert(elev_tile, arc);
+    frame_elevs.insert(elev_tile, (elev_hash, arc));
 }
 
 #[inline]
@@ -321,7 +381,7 @@ pub struct RetainedTerrainBuilder {
     plugin_textures: HashMap<u64, CachedPluginTexEntry>,
     cached_elev_arcs: HashMap<TileKey, (u64, Arc<TileElevation>)>,
     elev_mean_cache: HashMap<(TileKey, u64), f64>,
-    ground_snapshot: Option<Arc<RwLock<GroundElevSnapshot>>>,
+    ground_snapshot: Option<Arc<RwLock<Arc<GroundElevSnapshot>>>>,
     world: Arc<RwLock<EarthWorld>>,
     next_tex_id: u64,
     next_revision: u64,
@@ -339,6 +399,9 @@ pub struct RetainedTerrainBuilder {
     live_weather: OpenMeteoWeatherProvider,
     last_plugin_rev: u64,
     last_ocean_waves: OceanWavesConfig,
+    coastal_sdf_worker_state: crate::ocean::CoastalSdfWorkerState,
+    surface_distance_store: Arc<crate::ocean::CoastalSdfStore>,
+    surface_distance_enabled: Arc<AtomicBool>,
     weather_ids: HashMap<u64, u64>,
     weather_rev: u64,
     last_cloud_rev: u64,
@@ -410,7 +473,7 @@ impl RetainedTerrainBuilder {
             plugin_textures: HashMap::new(),
             cached_elev_arcs: HashMap::new(),
             elev_mean_cache: HashMap::new(),
-            ground_snapshot: Some(Arc::new(RwLock::new(GroundElevSnapshot::default()))),
+            ground_snapshot: Some(Arc::new(RwLock::new(Arc::new(GroundElevSnapshot::default())))),
             world: Arc::new(RwLock::new(EarthWorld::new())),
             next_tex_id,
             next_revision: 1,
@@ -428,6 +491,9 @@ impl RetainedTerrainBuilder {
             live_weather: OpenMeteoWeatherProvider::new(),
             last_plugin_rev,
             last_ocean_waves: OceanWavesConfig::default(),
+            coastal_sdf_worker_state: crate::ocean::CoastalSdfWorkerState::default(),
+            surface_distance_store: Arc::new(crate::ocean::CoastalSdfStore::default()),
+            surface_distance_enabled: Arc::new(AtomicBool::new(false)),
             weather_ids: HashMap::new(),
             weather_rev: 0,
             last_cloud_rev: 0,
@@ -496,8 +562,23 @@ impl RetainedTerrainBuilder {
         self.plugins.set_enabled(id, enabled)
     }
 
-    pub(crate) fn set_ground_snapshot(&mut self, snap: Arc<RwLock<GroundElevSnapshot>>) {
+    pub(crate) fn set_ground_snapshot(&mut self, snap: Arc<RwLock<Arc<GroundElevSnapshot>>>) {
         self.ground_snapshot = Some(snap);
+    }
+
+    pub(crate) fn set_surface_distance_store(&mut self, store: Arc<crate::ocean::CoastalSdfStore>) {
+        self.surface_distance_store = store;
+    }
+
+    pub(crate) fn set_surface_distance_enabled(&mut self, enabled: Arc<AtomicBool>) {
+        self.surface_distance_enabled = enabled;
+    }
+
+    /// Returns the latest published [`crate::surface_field::SurfaceDistanceField`], if available.
+    pub fn surface_distance_field(&self) -> Option<crate::surface_field::SurfaceDistanceField> {
+        self.surface_distance_store
+            .snapshot()
+            .map(|s| s.field.clone())
     }
 
     pub(crate) fn set_world(&mut self, world: Arc<RwLock<EarthWorld>>) {
@@ -505,10 +586,11 @@ impl RetainedTerrainBuilder {
     }
 
     pub fn sample_ground_elevation_m(&self, lat_deg: f64, lon_deg: f64) -> f64 {
-        self.ground_snapshot
+        let snap = self
+            .ground_snapshot
             .as_ref()
-            .and_then(|s| s.read().ok())
-            .map(|g| g.sample_elevation_m(lat_deg, lon_deg))
+            .and_then(|s| s.read().ok().map(|g| Arc::clone(&*g)));
+        snap.map(|g| g.sample_elevation_m(lat_deg, lon_deg))
             .unwrap_or(0.0)
     }
 
@@ -573,9 +655,13 @@ impl RetainedTerrainBuilder {
             self.cached_elev_arcs.clear();
             self.elev_mean_cache.clear();
             if let Some(ref snap_lock) = self.ground_snapshot {
-                if let Ok(mut guard) = snap_lock.write() {
-                    *guard = GroundElevSnapshot::default();
-                }
+                let fresh = Arc::new(GroundElevSnapshot::default());
+                let old = if let Ok(mut guard) = snap_lock.write() {
+                    Some(std::mem::replace(&mut *guard, fresh))
+                } else {
+                    None
+                };
+                drop(old);
             }
         }
     }
@@ -2002,7 +2088,7 @@ impl RetainedTerrainBuilder {
         let mut textures_out = Vec::new();
         let mut seen_tex_ids = HashSet::new();
         let mut seen_mesh_keys = HashSet::new();
-        let mut frame_elevs: HashMap<TileKey, Arc<TileElevation>> = HashMap::new();
+        let mut frame_elevs: HashMap<TileKey, (u64, Arc<TileElevation>)> = HashMap::new();
         let mut loaded_imagery: HashMap<TileKey, Arc<RetainedTileTexture>> = HashMap::new();
         let mut emitted_meta: Vec<(TileKey, TileKeyId, PatchBounds, bool, bool)> = Vec::new();
         let mut visible_leaves: Vec<TileKey> = Vec::new();
@@ -2174,11 +2260,13 @@ impl RetainedTerrainBuilder {
                             );
                             frame_elevs
                                 .get(&elev_tile)
-                                .cloned()
+                                .map(|(_, arc)| Arc::clone(arc))
                                 .or_else(|| Some(Arc::new(e.clone())))
                         } else {
                             let arc = Arc::new(e.clone());
-                            frame_elevs.entry(leaf).or_insert_with(|| Arc::clone(&arc));
+                            frame_elevs
+                                .entry(leaf)
+                                .or_insert_with(|| (elev_hash, Arc::clone(&arc)));
                             Some(arc)
                         }
                     } else {
@@ -2251,7 +2339,9 @@ impl RetainedTerrainBuilder {
                                 break;
                             }
                             for (leaf, arc, h) in updates {
-                                frame_elevs.entry(leaf).or_insert_with(|| Arc::clone(&arc));
+                                frame_elevs
+                                    .entry(leaf)
+                                    .or_insert_with(|| (h, Arc::clone(&arc)));
                                 if let Some(entry) = working_elevs.get_mut(&leaf) {
                                     entry.elev_tile = leaf;
                                     entry.is_synthesized = true;
@@ -2302,7 +2392,9 @@ impl RetainedTerrainBuilder {
                                 let h = hash_elevation_64(Some(&flat_elev));
                                 let arc = Arc::new(flat_elev);
                                 for leaf in still_missing {
-                                    frame_elevs.entry(leaf).or_insert_with(|| Arc::clone(&arc));
+                                    frame_elevs
+                                        .entry(leaf)
+                                        .or_insert_with(|| (h, Arc::clone(&arc)));
                                     if let Some(entry) = working_elevs.get_mut(&leaf) {
                                         entry.elev_tile = leaf;
                                         entry.is_synthesized = true;
@@ -2359,7 +2451,7 @@ impl RetainedTerrainBuilder {
                             }
                         }
                         for (leaf, arc, h) in stitched_updates {
-                            frame_elevs.insert(leaf, Arc::clone(&arc));
+                            frame_elevs.insert(leaf, (h, Arc::clone(&arc)));
                             if let Some(entry) = working_elevs.get_mut(&leaf) {
                                 entry.elev_tile = leaf;
                                 entry.is_synthesized = true;
@@ -2696,34 +2788,113 @@ impl RetainedTerrainBuilder {
 
         // Publish updated ground elevation snapshot prior to WORLD_BUILD and DYNAMIC_OVERLAYS
         // so both ocean shorelines and custom 3D placement plugins observe exact frame heights.
-        let mut patches: Vec<(TileKey, Arc<TileElevation>)> = frame_elevs.into_iter().collect();
-        patches.sort_by(|a, b| b.0.level.cmp(&a.0.level));
+        let patches: Vec<(TileKey, u64, Arc<TileElevation>)> = frame_elevs
+            .into_iter()
+            .map(|(k, (h, arc))| (k, h, arc))
+            .collect();
         if self.cached_elev_arcs.len() > 512 {
-            let keep: HashSet<TileKey> = patches.iter().map(|(k, _)| *k).collect();
+            let keep: HashSet<TileKey> = patches.iter().map(|(k, _, _)| *k).collect();
             self.cached_elev_arcs.retain(|k, _| keep.contains(k));
         }
-        let ground_snap_val = GroundElevSnapshot {
-            projection: input.tile_projection,
+        let ground_snap_val = Arc::new(GroundElevSnapshot::from_patches(
+            input.tile_projection,
             patches,
-        };
+        ));
         if input.elevation_enabled {
             if let Some(ref snap_lock) = self.ground_snapshot {
-                if let Ok(mut guard) = snap_lock.write() {
-                    *guard = ground_snap_val.clone();
-                }
+                let next_arc = Arc::clone(&ground_snap_val);
+                let old = if let Ok(mut guard) = snap_lock.write() {
+                    Some(std::mem::replace(&mut *guard, next_arc))
+                } else {
+                    None
+                };
+                drop(old);
             }
         }
 
         let mut dynamic_meshes = Vec::new();
         let hooks = self.plugins.active_hooks();
-        if hooks.intersects(EarthPluginHooks::WORLD_BUILD) {
+        let want_surface_field = self.surface_distance_enabled.load(Ordering::Acquire);
+        let need_imagery_index = hooks
+            .intersects(EarthPluginHooks::WORLD_BUILD | EarthPluginHooks::OCEAN)
+            || want_surface_field;
+        let indexed_imagery = if need_imagery_index {
             let mut tiles: Vec<(TileKey, Arc<RetainedTileTexture>)> =
                 loaded_imagery.into_iter().collect();
-            tiles.sort_by(|a, b| b.0.level.cmp(&a.0.level));
-            let imagery_snapshot = LoadedTileImagerySnapshot {
-                projection: input.tile_projection,
+            tiles.sort_by_key(|(k, _)| (std::cmp::Reverse(k.level), k.x, k.y));
+            let indexed = Arc::new(IndexedTileImagery::from_tiles(
+                input.tile_projection,
                 tiles,
+            ));
+            self.surface_distance_store
+                .publish_imagery_if_changed(&indexed);
+            Some(indexed)
+        } else {
+            None
+        };
+
+        // Run surface / coastal distance field rasterization on this worker thread completely
+        // OUTSIDE every plugin mutex and ground_snapshot lock so main-thread queries & ocean hooks are O(1).
+        let sdf_updated = {
+            let ocean_handle = if hooks.intersects(EarthPluginHooks::OCEAN) {
+                self.plugins
+                    .with_plugin::<OceanWavesPlugin, _>(OceanWavesPlugin::ID, |p| {
+                        p.worker_sdf_handle(input)
+                    })
+            } else {
+                None
             };
+            if let Some(mut handle) = ocean_handle {
+                if want_surface_field {
+                    handle.enabled = true;
+                    handle.allow_2d = true;
+                    handle.config.coastal_shoaling = true;
+                }
+                let updated = crate::ocean::update_coastal_sdf_off_thread(
+                    &handle,
+                    &mut self.coastal_sdf_worker_state,
+                    input,
+                    ll,
+                    idle_factor,
+                    Some(&ground_snap_val),
+                    indexed_imagery.as_ref(),
+                );
+                // Mirror the Arc<CoastalSdfSnapshot> pointer (~50 ns) into the viewport's shared
+                // surface_distance_store so EarthViewport::surface_distance_field() is strictly O(1).
+                if let Some(snap) = handle.store.snapshot() {
+                    let mirror_needed = self
+                        .surface_distance_store
+                        .snapshot()
+                        .is_none_or(|cur| !Arc::ptr_eq(&cur, &snap));
+                    if mirror_needed {
+                        self.surface_distance_store
+                            .publish_snapshot(snap, handle.store.refinement_pending());
+                    } else {
+                        self.surface_distance_store
+                            .set_refinement_pending(handle.store.refinement_pending());
+                    }
+                }
+                updated
+            } else if want_surface_field {
+                let handle = crate::ocean::CoastalSdfWorkerHandle::standalone_for_surface_field(
+                    Arc::clone(&self.surface_distance_store),
+                    input.ocean_waves.clone(),
+                );
+                crate::ocean::update_coastal_sdf_off_thread(
+                    &handle,
+                    &mut self.coastal_sdf_worker_state,
+                    input,
+                    ll,
+                    idle_factor,
+                    Some(&ground_snap_val),
+                    indexed_imagery.as_ref(),
+                )
+            } else {
+                false
+            }
+        };
+
+        if hooks.intersects(EarthPluginHooks::WORLD_BUILD) {
             let mut world_ctx = EarthWorldBuildContext {
                 input,
                 camera: &camera,
@@ -2734,7 +2905,9 @@ impl RetainedTerrainBuilder {
                 textures: &mut textures_out,
                 dynamic_meshes: &mut dynamic_meshes,
                 ground_snapshot: Some(&ground_snap_val),
-                imagery_snapshot: Some(&imagery_snapshot),
+                imagery_snapshot: None,
+                indexed_imagery: indexed_imagery.as_deref(),
+                coastal_sdf_handled_off_thread: true,
                 tex_seen_ids: &mut seen_tex_ids,
                 plugin_tex_cache: &mut self.plugin_textures,
                 next_tex_id: &mut self.next_tex_id,
@@ -2774,7 +2947,7 @@ impl RetainedTerrainBuilder {
                 .run_particle_layers(&mut p_ctx, &mut particle_layers, &mut particle_textures);
         }
 
-        let ocean = if self.include_ocean
+        let ocean = if (self.include_ocean || sdf_updated)
             && ll.map_2d_morph <= 0.05
             && hooks.intersects(EarthPluginHooks::OCEAN)
         {
@@ -3246,7 +3419,9 @@ pub struct EarthTileWorker {
     shared: Arc<(Mutex<WorkerShared>, Condvar)>,
     completed_seq: Arc<AtomicU64>,
     satellite_store: Arc<SatelliteCatalogStore>,
-    ground_snapshot: Arc<RwLock<GroundElevSnapshot>>,
+    ground_snapshot: Arc<RwLock<Arc<GroundElevSnapshot>>>,
+    surface_distance_store: Arc<crate::ocean::CoastalSdfStore>,
+    surface_distance_enabled: Arc<AtomicBool>,
     last_buildings_mesh: Arc<RwLock<Option<RetainedDynamicMesh>>>,
     dynamic_mesh_id_base: u64,
     thread: Option<JoinHandle<()>>,
@@ -3300,7 +3475,9 @@ impl EarthTileWorker {
             Condvar::new(),
         ));
         let completed_seq = Arc::new(AtomicU64::new(0));
-        let ground_snapshot = Arc::new(RwLock::new(GroundElevSnapshot::default()));
+        let ground_snapshot = Arc::new(RwLock::new(Arc::new(GroundElevSnapshot::default())));
+        let surface_distance_store = Arc::new(crate::ocean::CoastalSdfStore::default());
+        let surface_distance_enabled = Arc::new(AtomicBool::new(false));
         let last_buildings_mesh = Arc::new(RwLock::new(None));
         let dynamic_mesh_id_base =
             NEXT_BUILDER_DYN_MESH_ID_BLOCK.fetch_add(16, Ordering::Relaxed);
@@ -3308,6 +3485,8 @@ impl EarthTileWorker {
         let shared_env = Arc::clone(&shared);
         let completed_bg = Arc::clone(&completed_seq);
         let ground_snapshot_bg = Arc::clone(&ground_snapshot);
+        let surface_distance_store_bg = Arc::clone(&surface_distance_store);
+        let surface_distance_enabled_bg = Arc::clone(&surface_distance_enabled);
         let last_buildings_bg = Arc::clone(&last_buildings_mesh);
         let world_bg = Arc::clone(&world);
         let env_wakeup_outer = wakeup.clone();
@@ -3347,6 +3526,8 @@ impl EarthTileWorker {
                 builder.set_include_particles(false);
                 builder.set_include_ocean(false);
                 builder.set_ground_snapshot(ground_snapshot_bg);
+                builder.set_surface_distance_store(surface_distance_store_bg);
+                builder.set_surface_distance_enabled(surface_distance_enabled_bg);
                 builder.set_last_buildings_mesh(last_buildings_bg);
                 builder.set_dynamic_mesh_id_base(dynamic_mesh_id_base);
                 builder.set_world(world_bg);
@@ -3427,6 +3608,9 @@ impl EarthTileWorker {
                     }
                     last_canonical_2d = Some(is_canon_2d);
 
+                    if let Some(ref wake) = wakeup {
+                        wake();
+                    }
                     {
                         let (lock, cv) = &*shared_bg;
                         let mut guard = lock.lock().unwrap();
@@ -3438,9 +3622,6 @@ impl EarthTileWorker {
                         completed_bg.store(seq, Ordering::Release);
                         cv.notify_all();
                     }
-                    if let Some(ref wake) = wakeup {
-                        wake();
-                    }
                 }
             })
             .expect("spawn strata-earth-worker thread");
@@ -3450,6 +3631,8 @@ impl EarthTileWorker {
             completed_seq,
             satellite_store,
             ground_snapshot,
+            surface_distance_store,
+            surface_distance_enabled,
             last_buildings_mesh,
             dynamic_mesh_id_base,
             thread: Some(handle),
@@ -3460,6 +3643,54 @@ impl EarthTileWorker {
     #[inline]
     pub(crate) fn dynamic_mesh_id_base(&self) -> u64 {
         self.dynamic_mesh_id_base
+    }
+
+    #[inline]
+    pub(crate) fn set_surface_distance_field_enabled(&self, enabled: bool) -> bool {
+        self.surface_distance_enabled
+            .swap(enabled, Ordering::AcqRel)
+            != enabled
+    }
+
+    #[inline]
+    pub(crate) fn surface_distance_field_enabled(&self) -> bool {
+        self.surface_distance_enabled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn surface_distance_field(&self) -> Option<crate::surface_field::SurfaceDistanceField> {
+        self.surface_distance_store
+            .snapshot()
+            .map(|s| s.field.clone())
+    }
+
+    #[inline]
+    pub(crate) fn surface_distance_refinement_pending(&self) -> bool {
+        self.surface_distance_store.refinement_pending()
+    }
+
+    #[inline]
+    pub(crate) fn sample_water_weight_fallback(
+        &self,
+        lat_deg: f64,
+        lon_deg: f64,
+        elev_m: f64,
+        projection: TileProjection,
+    ) -> f32 {
+        if let Some(img) = self.surface_distance_store.imagery_index() {
+            let gx = tile_grid_x(lon_deg);
+            let gy = tile_grid_y(projection, lat_deg);
+            crate::ocean::classify_non_land_water_indexed(
+                lat_deg,
+                lon_deg,
+                gx,
+                gy,
+                elev_m,
+                Some(&img),
+            )
+        } else {
+            crate::ocean::classify_non_land_water(lat_deg, lon_deg, elev_m, None)
+        }
     }
 
     pub(crate) fn last_buildings_mesh(&self) -> Option<RetainedDynamicMesh> {
@@ -3504,9 +3735,8 @@ impl EarthTileWorker {
 
     /// Samples terrain height in metres above WGS84 from the latest worker frame's elevation tiles.
     pub fn sample_ground_elevation_m(&self, lat_deg: f64, lon_deg: f64) -> f64 {
-        self.ground_snapshot
-            .read()
-            .map(|s| s.sample_elevation_m(lat_deg, lon_deg))
+        let snap = self.ground_snapshot.read().ok().map(|s| Arc::clone(&*s));
+        snap.map(|s| s.sample_elevation_m(lat_deg, lon_deg))
             .unwrap_or(0.0)
     }
 
@@ -3616,6 +3846,11 @@ pub struct EarthViewport {
     last_geo_lon_sector: i32,
     idle_elapsed_s: f64,
     idle_stage: u8,
+    coastal_settle_elapsed_s: f64,
+    coastal_settle_dispatched: bool,
+    pending_overlay_publish: bool,
+    pending_particle_publish: bool,
+    pending_ocean_publish: bool,
     last_camera_pose_sig: u64,
     stopped: Arc<AtomicBool>,
 }
@@ -3778,6 +4013,11 @@ impl EarthViewport {
                 .round() as i32,
             idle_elapsed_s: 0.0,
             idle_stage: 0,
+            coastal_settle_elapsed_s: 0.0,
+            coastal_settle_dispatched: false,
+            pending_overlay_publish: false,
+            pending_particle_publish: false,
+            pending_ocean_publish: false,
             last_camera_pose_sig: initial_pose_sig,
             stopped: Arc::new(AtomicBool::new(false)),
         };
@@ -4464,6 +4704,18 @@ impl EarthViewport {
 
     /// Advances all animated plugins (precipitation, GPU ocean waves, cloud spin, satellites, custom plugins) in O(1).
     pub fn step_dynamic_overlays(&mut self, dt_s: f64, tick_satellites: bool) -> bool {
+        self.step_dynamic_overlays_coalesced(dt_s, tick_satellites, false)
+    }
+
+    /// Advances all animated plugins in O(1), optionally deferring retained-scene publication
+    /// into an immediately following [`Self::update_camera`] or [`Self::update_camera_with_up`]
+    /// call so active camera motion publishes camera + ocean/overlay state at most once per frame.
+    pub fn step_dynamic_overlays_coalesced(
+        &mut self,
+        dt_s: f64,
+        tick_satellites: bool,
+        defer_publish: bool,
+    ) -> bool {
         let ll = self.input.low_level_state();
         let ws = self.resolve_weather_snapshot();
         let ground_elevation_m = self.sample_ground_elevation_m(
@@ -4485,6 +4737,18 @@ impl EarthViewport {
         }
         let (other_dirty, particle_dirty, ocean_dirty) =
             self.plugins.run_tick_detailed(dt_s, &ctx);
+        if defer_publish {
+            if other_dirty {
+                self.pending_overlay_publish = true;
+            }
+            if particle_dirty {
+                self.pending_particle_publish = true;
+            }
+            if ocean_dirty {
+                self.pending_ocean_publish = true;
+            }
+            return other_dirty || particle_dirty || ocean_dirty;
+        }
         if other_dirty {
             self.publish_camera_and_overlays();
             true
@@ -4669,21 +4933,25 @@ impl EarthViewport {
         self.input.viewport.height = viewport_h.max(1.0) as f32;
         let ll = self.input.low_level_state();
         let flat_t = ll.local_25d_blend.max(ll.map_2d_morph);
+        let pending_overlays = std::mem::take(&mut self.pending_overlay_publish);
+        let pending_particles = std::mem::take(&mut self.pending_particle_publish);
+        let pending_ocean = std::mem::take(&mut self.pending_ocean_publish);
         let ocean_hooked = self
             .plugins
             .active_hooks()
             .intersects(EarthPluginHooks::OCEAN);
-        let need_ocean =
-            ocean_hooked && (self.input.ocean_waves.enabled || self.had_active_ocean);
+        let need_ocean = pending_ocean
+            || (ocean_hooked && (self.input.ocean_waves.enabled || self.had_active_ocean));
         let particles_hooked = self
             .plugins
             .active_hooks()
             .intersects(EarthPluginHooks::PARTICLES);
-        let need_particles = particles_hooked
-            && (self.input.precipitation.enabled
-                || self.had_active_particles
-                || (self.input.base_weather.enabled
-                    && self.input.precipitation.sync_with_base_weather));
+        let need_particles = pending_particles
+            || (particles_hooked
+                && (self.input.precipitation.enabled
+                    || self.had_active_particles
+                    || (self.input.base_weather.enabled
+                        && self.input.precipitation.sync_with_base_weather)));
 
         let (has_world, has_px_sized) = self
             .world
@@ -4706,7 +4974,7 @@ impl EarthViewport {
             false
         };
 
-        if (flat_t - self.last_overlay_flat_t).abs() > 0.015 {
+        if pending_overlays || (flat_t - self.last_overlay_flat_t).abs() > 0.015 {
             self.publish_camera_and_overlays();
         } else if need_geo_refresh && (need_particles || need_ocean) {
             let ws = self.resolve_weather_snapshot();
@@ -4737,6 +5005,8 @@ impl EarthViewport {
             self.last_camera_pose_sig = pose_sig;
             self.idle_elapsed_s = 0.0;
             self.idle_stage = 0;
+            self.coastal_settle_elapsed_s = 0.0;
+            self.coastal_settle_dispatched = false;
         }
         if !self.stopped.load(Ordering::Relaxed) {
             let idle_f = self.idle_refinement_factor();
@@ -4939,52 +5209,82 @@ impl EarthViewport {
         self.input.idle_high_res.enabled && self.idle_stage > 0
     }
 
-    /// Advances stationary-camera idle high-resolution refinement by `dt_s` seconds.
-    ///
-    /// Does zero work when [`IdleHighResConfig::enabled`] is `false`. When enabled and
-    /// `is_interacting == false`, promotes refinement in two smooth stages (`0.5` after
-    /// `idle_delay_s`, `1.0` after `idle_delay_s * 2.2`), queueing a single background LOD
-    /// pass per promotion so viewed tiles progressively sharpen without flooding the queue.
-    pub fn step_idle_refinement(&mut self, dt_s: f64, is_interacting: bool) -> bool {
-        if !self.input.idle_high_res.enabled {
-            let was_refined = self.idle_stage != 0;
-            self.idle_elapsed_s = 0.0;
-            self.idle_stage = 0;
-            if was_refined && !self.stopped.load(Ordering::Relaxed) {
-                self.worker.request_update_with_idle(self.input.clone(), 0.0);
-            }
-            return was_refined;
-        }
-        if is_interacting {
-            let was_refined = self.idle_stage != 0;
-            self.idle_elapsed_s = 0.0;
-            self.idle_stage = 0;
-            if was_refined && !self.stopped.load(Ordering::Relaxed) {
-                self.worker.request_update_with_idle(self.input.clone(), 0.0);
-            }
-            return was_refined;
-        }
-        let dt = dt_s.clamp(0.0, 0.25);
-        self.idle_elapsed_s += dt;
-        let delay1 = self.input.idle_high_res.idle_delay_s.clamp(0.05, 10.0);
-        let delay2 = delay1 * 2.2;
-        let next_stage = if self.idle_elapsed_s >= delay2 {
-            2
-        } else if self.idle_elapsed_s >= delay1 {
-            1
-        } else {
-            0
-        };
-        if next_stage != self.idle_stage {
-            self.idle_stage = next_stage;
-            if !self.stopped.load(Ordering::Relaxed) {
-                let idle_f = self.idle_refinement_factor();
-                self.worker
-                    .request_update_with_idle(self.input.clone(), idle_f);
-            }
+    fn coastal_sdf_refinement_pending(&self) -> bool {
+        if self.worker.surface_distance_field_enabled()
+            && self.worker.surface_distance_refinement_pending()
+        {
             return true;
         }
-        false
+        if !self.input.ocean_waves.enabled || !self.input.ocean_waves.coastal_shoaling {
+            return false;
+        }
+        self.plugins
+            .with_plugin::<OceanWavesPlugin, _>(OceanWavesPlugin::ID, |p| {
+                p.needs_coastal_sdf_refinement()
+            })
+            .unwrap_or(false)
+    }
+
+    /// Advances stationary-camera idle high-resolution refinement by `dt_s` seconds.
+    ///
+    /// Also dispatches a single background coastal SDF settle pass when a motion-throttled
+    /// or draft-resolution coastal SDF is pending after the camera stops moving.
+    pub fn step_idle_refinement(&mut self, dt_s: f64, is_interacting: bool) -> bool {
+        let dt = dt_s.clamp(0.0, 0.25);
+        let mut queued_worker = false;
+        let mut idle_refined = false;
+
+        if !self.input.idle_high_res.enabled || is_interacting {
+            let was_refined = self.idle_stage != 0;
+            self.idle_elapsed_s = 0.0;
+            self.idle_stage = 0;
+            if was_refined && !self.stopped.load(Ordering::Relaxed) {
+                self.worker.request_update_with_idle(self.input.clone(), 0.0);
+                queued_worker = true;
+            }
+            idle_refined = was_refined;
+        } else {
+            self.idle_elapsed_s += dt;
+            let delay1 = self.input.idle_high_res.idle_delay_s.clamp(0.05, 10.0);
+            let delay2 = delay1 * 2.2;
+            let next_stage = if self.idle_elapsed_s >= delay2 {
+                2
+            } else if self.idle_elapsed_s >= delay1 {
+                1
+            } else {
+                0
+            };
+            if next_stage != self.idle_stage {
+                self.idle_stage = next_stage;
+                if !self.stopped.load(Ordering::Relaxed) {
+                    let idle_f = self.idle_refinement_factor();
+                    self.worker
+                        .request_update_with_idle(self.input.clone(), idle_f);
+                    queued_worker = true;
+                }
+                idle_refined = true;
+            }
+        }
+
+        // Refine any motion-throttled or 64x64 draft coastal SDF to full 128x128 once settled,
+        // independently of `idle_high_res.enabled` (e.g. EarthQualityPreset::High).
+        if is_interacting {
+            self.coastal_settle_elapsed_s = 0.0;
+            self.coastal_settle_dispatched = false;
+        } else if !self.coastal_settle_dispatched && self.coastal_sdf_refinement_pending() {
+            self.coastal_settle_elapsed_s += dt;
+            if self.coastal_settle_elapsed_s >= 0.20 {
+                self.coastal_settle_dispatched = true;
+                if !queued_worker && !self.stopped.load(Ordering::Relaxed) {
+                    let idle_f = self.idle_refinement_factor();
+                    self.worker
+                        .request_update_with_idle(self.input.clone(), idle_f);
+                }
+                idle_refined = true;
+            }
+        }
+
+        idle_refined
     }
 
     /// Updates full [`EarthInput`] configuration (`layers`, `surface_mode`, `camera`, `viewport`, etc.).
@@ -5072,6 +5372,72 @@ impl EarthViewport {
             return 0.0;
         }
         self.worker.sample_ground_elevation_m(lat_deg, lon_deg)
+    }
+
+    /// Enables or disables independent background building of the [`crate::surface_field::SurfaceDistanceField`].
+    ///
+    /// When `ocean_waves.enabled && ocean_waves.coastal_shoaling` is already enabled, the distance
+    /// field is shared automatically from the exact same off-thread EDT pass with zero duplicate work.
+    /// Enabling this flag additionally builds the distance field when ocean waves / coastal shoaling
+    /// are disabled or in low-altitude `Mode2D` views.
+    pub fn set_surface_distance_field_enabled(&mut self, enabled: bool) {
+        let changed = self.worker.set_surface_distance_field_enabled(enabled);
+        if changed && enabled && !self.stopped.load(Ordering::Relaxed) {
+            let idle_f = self.idle_refinement_factor();
+            self.worker
+                .request_update_with_idle(self.input.clone(), idle_f);
+        }
+    }
+
+    /// Returns whether independent background [`crate::surface_field::SurfaceDistanceField`] building is enabled.
+    #[inline]
+    pub fn surface_distance_field_enabled(&self) -> bool {
+        self.worker.surface_distance_field_enabled()
+    }
+
+    /// Returns a lock-free `Arc`-backed [`crate::surface_field::SurfaceDistanceField`] snapshot
+    /// covering the active low-altitude region in O(1), if available.
+    #[inline]
+    pub fn surface_distance_field(&self) -> Option<crate::surface_field::SurfaceDistanceField> {
+        self.worker.surface_distance_field()
+    }
+
+    /// Samples local surface water classification, terrain elevation, and proximity/orientation
+    /// relative to the nearest land boundary at `(lat_deg, lon_deg)` in O(1).
+    ///
+    /// When `(lat_deg, lon_deg)` falls inside the active [`crate::surface_field::SurfaceDistanceField`],
+    /// returns bilinearly interpolated Euclidean land distance and directional vectors; otherwise
+    /// falls back to point-level water classification with `distance_to_land_m: None`.
+    pub fn sample_surface_proximity(
+        &self,
+        lat_deg: f64,
+        lon_deg: f64,
+    ) -> crate::surface_field::SurfaceProximitySample {
+        let elevation_m = self.sample_ground_elevation_m(lat_deg, lon_deg);
+        if let Some(field) = self.worker.surface_distance_field() {
+            if let Some(mut sample) = field.sample(lat_deg, lon_deg) {
+                sample.elevation_m = elevation_m;
+                return sample;
+            }
+        }
+        let water_weight = self.worker.sample_water_weight_fallback(
+            lat_deg,
+            lon_deg,
+            elevation_m,
+            self.input.tile_projection,
+        );
+        crate::surface_field::SurfaceProximitySample {
+            water_weight,
+            elevation_m,
+            distance_to_land_m: None,
+            edge_margin_m: 0.0,
+            is_interior_exact: false,
+            toward_land_en: [0.0, 0.0],
+            away_from_land_en: [0.0, 0.0],
+            contour_tangent_en: [0.0, 0.0],
+            cell_size_m: 0.0,
+            is_draft: false,
+        }
     }
 
     /// Borrows the geodetic [`EarthWorld`] for read inspection.

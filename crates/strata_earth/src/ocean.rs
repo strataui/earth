@@ -2,24 +2,28 @@
 //! and opt-in O(N) Euclidean Distance Transform coastal shoreline shoaling & periodic surf.
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use strata_render::scene3d::{
     RetainedOceanSurface, RetainedOceanWaveTrain, RetainedTileTexture,
 };
 
-use crate::geodesy::{wgs84, wrap_longitude, Geodetic};
+use crate::geodesy::{tile_bounds, tile_bounds_mercator, wgs84, wrap_longitude, Geodetic, TileKey, TileProjection};
 use crate::plugins::{
-    EarthOceanContext, EarthPlugin, EarthPluginFrameContext, EarthPluginHooks,
-    EarthWorldBuildContext, LoadedTileImagerySnapshot,
+    sample_land_mask_at, EarthOceanContext, EarthPlugin, EarthPluginFrameContext, EarthPluginHooks,
+    EarthWorldBuildContext, IndexedTileImagery, LoadedTileImagerySnapshot,
 };
-use crate::scene::{EarthInput, OceanWavesConfig};
+use crate::scene::{EarthInput, EarthLowLevelState, OceanWavesConfig};
 use crate::weather_api::WindVector;
-
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::worker::{tile_grid_x, tile_grid_y, GroundElevSnapshot};
 
 static NEXT_COASTAL_SDF_TEX_ID: AtomicU64 = AtomicU64::new(0xE47A_1000);
 const COASTAL_SDF_RES: u32 = 128;
+const COASTAL_SDF_DRAFT_RES: u32 = 64;
+const COASTAL_SDF_MOTION_COOLDOWN: Duration = Duration::from_millis(180);
+const COASTAL_SDF_MOTION_WINDOW: Duration = Duration::from_millis(220);
 
 fn alloc_coastal_sdf_tex_id() -> u64 {
     NEXT_COASTAL_SDF_TEX_ID.fetch_add(1, Ordering::Relaxed)
@@ -34,7 +38,38 @@ fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-use crate::plugins::sample_land_mask_at;
+#[inline]
+fn classify_water_pixel(land_r: f32, elev_m: f64, elev_fade: f32, rgba: Option<[u8; 4]>) -> f32 {
+    if let Some([r, g, b, _a]) = rgba {
+        let max_rgb = r.max(g).max(b);
+        let min_rgb = r.min(g).min(b);
+        let cool_water =
+            b >= r && b as i32 + 6 >= g as i32 && (b as i32 - r as i32 >= 3 || max_rgb < 110);
+        let emerald_water =
+            (b as i32 >= r as i32 + 4) && (g as i32 >= r as i32 + 4) && r < 118;
+        let surf_foam =
+            min_rgb > 142 && (b as i32 >= r as i32 - 3) && elev_m < 0.85 && land_r < 0.72;
+        let warm_or_foliage_land =
+            (r as i32 - b as i32 >= 6) || (min_rgb > 164 && r as i32 > b as i32 + 2);
+        let px_water = if warm_or_foliage_land {
+            0.0
+        } else if cool_water || emerald_water || surf_foam {
+            1.0
+        } else {
+            0.0
+        };
+        let mask_water = 1.0 - smoothstep_f32(0.18, 0.72, land_r);
+        let blended = if land_r < 0.30 {
+            px_water * 0.72 + mask_water * 0.28
+        } else {
+            px_water
+        };
+        return (blended * elev_fade).clamp(0.0, 1.0);
+    }
+
+    let mask_water = 1.0 - smoothstep_f32(0.16, 0.62, land_r);
+    (mask_water * elev_fade).clamp(0.0, 1.0)
+}
 
 /// Determines non-land water weight in `[0.0 .. 1.0]` combining global landmass mask,
 /// loaded terrain elevation, and coastal tile pixel classification.
@@ -66,80 +101,61 @@ pub fn classify_non_land_water(
     // Coastal transition & inland harbors/bays: refine sharply against loaded tile imagery.
     // Physically, chlorophyll foliage & tan beach sand absorb blue (R > B), whereas both deep blue
     // pelagic water and emerald/kelp coastal seawater absorb red (B > R).
-    if let Some(snap) = imagery {
-        if let Some([r, g, b, _a]) = snap.sample_rgba(lat_deg, lon_deg) {
-            let max_rgb = r.max(g).max(b);
-            let min_rgb = r.min(g).min(b);
-            let cool_water =
-                b >= r && b as i32 + 6 >= g as i32 && (b as i32 - r as i32 >= 3 || max_rgb < 110);
-            let emerald_water =
-                (b as i32 >= r as i32 + 4) && (g as i32 >= r as i32 + 4) && r < 118;
-            let surf_foam =
-                min_rgb > 142 && (b as i32 >= r as i32 - 3) && elev_m < 0.85 && land_r < 0.72;
-            let warm_or_foliage_land =
-                (r as i32 - b as i32 >= 6) || (min_rgb > 164 && r as i32 > b as i32 + 2);
-            let px_water = if warm_or_foliage_land {
-                0.0
-            } else if cool_water || emerald_water || surf_foam {
-                1.0
-            } else {
-                0.0
-            };
-            let mask_water = 1.0 - smoothstep_f32(0.18, 0.72, land_r);
-            let blended = if land_r < 0.30 {
-                px_water * 0.72 + mask_water * 0.28
-            } else {
-                px_water
-            };
-            return (blended * elev_fade).clamp(0.0, 1.0);
-        }
-    }
-
-    let mask_water = 1.0 - smoothstep_f32(0.16, 0.62, land_r);
-    (mask_water * elev_fade).clamp(0.0, 1.0)
+    let rgba = imagery.and_then(|snap| snap.sample_rgba(lat_deg, lon_deg));
+    classify_water_pixel(land_r, elev_m, elev_fade, rgba)
 }
 
-/// 1D squared Euclidean Distance Transform (Felzenszwalb & Huttenlocher, O(N) exact).
-fn edt_1d(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
-    let n = f.len();
-    if n == 0 {
-        return;
+/// O(1) water classifier using precomputed normalized tile-grid coordinates `(gx, gy)`
+/// and an indexed tile imagery pyramid (zero trig, zero linear scans).
+#[inline]
+pub(crate) fn classify_non_land_water_indexed(
+    lat_deg: f64,
+    lon_deg: f64,
+    gx: f64,
+    gy: f64,
+    elev_m: f64,
+    imagery: Option<&IndexedTileImagery>,
+) -> f32 {
+    let land_r = sample_land_mask_at(lat_deg, lon_deg);
+    if land_r >= 0.95 && elev_m > 1.2 {
+        return 0.0;
     }
-    let mut k = 0usize;
-    v[0] = 0;
-    z[0] = f32::NEG_INFINITY;
-    z[1] = f32::INFINITY;
+    if elev_m > 2.2 {
+        return 0.0;
+    }
+    let elev_fade = 1.0 - smoothstep_f32(0.25, 1.9, elev_m as f32);
+    if elev_fade <= 0.01 {
+        return 0.0;
+    }
+    if land_r <= 0.07 {
+        return elev_fade;
+    }
+    let rgba = imagery.and_then(|snap| snap.sample_rgba_at_grid(gx, gy));
+    classify_water_pixel(land_r, elev_m, elev_fade, rgba)
+}
 
-    for q in 1..n {
-        let fq = f[q];
-        loop {
-            let vk = v[k];
-            let s = ((fq + (q * q) as f32) - (f[vk] + (vk * vk) as f32))
-                / (2.0 * (q as f32 - vk as f32));
-            if s <= z[k] {
-                if k == 0 {
-                    z[0] = f32::NEG_INFINITY;
-                    break;
-                }
-                k -= 1;
-            } else {
-                k += 1;
-                v[k] = q;
-                z[k] = s;
-                z[k + 1] = f32::INFINITY;
-                break;
-            }
-        }
-    }
+use crate::surface_field::{compute_surface_edt, SurfaceDistanceField, SurfaceEdtOutput};
 
-    let mut k = 0usize;
-    for q in 0..n {
-        while z[k + 1] < q as f32 {
-            k += 1;
-        }
-        let d = q as f32 - v[k] as f32;
-        out[q] = d * d + f[v[k]];
+fn encode_edt_to_rgba8(edt: &SurfaceEdtOutput, shoaling_range_m: f32) -> Vec<u8> {
+    let n = edt.water_mask.len();
+    let inv_range = 1.0 / shoaling_range_m.max(10.0);
+    let mut rgba = vec![0u8; n * 4];
+    for idx in 0..n {
+        let w = edt.water_mask[idx].clamp(0.0, 1.0);
+        let dm = edt.dist_m[idx];
+        let d_norm = if dm.is_finite() {
+            (dm * inv_range).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let [dir_e, dir_n] = edt.toward_land_en[idx];
+        let o = idx * 4;
+        rgba[o] = (w * 255.0).round() as u8;
+        rgba[o + 1] = (d_norm * 255.0).round() as u8;
+        rgba[o + 2] = ((dir_e * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+        rgba[o + 3] = ((dir_n * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
     }
+    rgba
 }
 
 /// Computes an exact O(N) Euclidean Distance-to-Shore RGBA8 texture from a `width x height`
@@ -158,72 +174,8 @@ pub fn compute_coastal_sdf_grid(
     cell_size_m: f32,
     shoaling_range_m: f32,
 ) -> Vec<u8> {
-    let n = width * height;
-    const INF: f32 = 1.0e14;
-
-    let mut row_in = vec![0.0f32; width.max(height)];
-    let mut row_out = vec![0.0f32; width.max(height)];
-    let mut v_buf = vec![0usize; width.max(height) + 1];
-    let mut z_buf = vec![0.0f32; width.max(height) + 2];
-
-    let mut d2 = vec![INF; n];
-    // Pass 1: horizontal 1D EDT per row (land cells have initial distance 0).
-    for y in 0..height {
-        let base = y * width;
-        for x in 0..width {
-            row_in[x] = if water_grid[base + x] < 0.45 { 0.0 } else { INF };
-        }
-        edt_1d(&row_in[..width], &mut row_out[..width], &mut v_buf, &mut z_buf);
-        d2[base..base + width].copy_from_slice(&row_out[..width]);
-    }
-    // Pass 2: vertical 1D EDT per column.
-    let mut dist_m = vec![0.0f32; n];
-    for x in 0..width {
-        for y in 0..height {
-            row_in[y] = d2[y * width + x];
-        }
-        edt_1d(&row_in[..height], &mut row_out[..height], &mut v_buf, &mut z_buf);
-        for y in 0..height {
-            let sq = row_out[y];
-            dist_m[y * width + x] = if sq >= INF * 0.5 {
-                shoaling_range_m * 2.0
-            } else {
-                sq.max(0.0).sqrt() * cell_size_m
-            };
-        }
-    }
-
-    let inv_range = 1.0 / shoaling_range_m.max(10.0);
-    let mut rgba = vec![0u8; n * 4];
-    for y in 0..height {
-        let y0 = y.saturating_sub(1);
-        let y1 = (y + 1).min(height - 1);
-        for x in 0..width {
-            let x0 = x.saturating_sub(1);
-            let x1 = (x + 1).min(width - 1);
-            let idx = y * width + x;
-            let w = water_grid[idx].clamp(0.0, 1.0);
-            let dm = dist_m[idx];
-            let d_norm = (dm * inv_range).clamp(0.0, 1.0);
-
-            // Gradient points AWAY from land -> negate to obtain unit vector TOWARD nearest shoreline!
-            let gx = dist_m[y * width + x1] - dist_m[y * width + x0];
-            let gy = dist_m[y1 * width + x] - dist_m[y0 * width + x];
-            let glen = (gx * gx + gy * gy).sqrt();
-            let (dir_e, dir_n) = if glen > 1e-4 {
-                (-gx / glen, -gy / glen)
-            } else {
-                (0.0, 0.0)
-            };
-
-            let o = idx * 4;
-            rgba[o] = (w * 255.0).round() as u8;
-            rgba[o + 1] = (d_norm * 255.0).round() as u8;
-            rgba[o + 2] = ((dir_e * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[o + 3] = ((dir_n * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-    }
-    rgba
+    let edt = compute_surface_edt(water_grid, width, height, cell_size_m, cell_size_m);
+    encode_edt_to_rgba8(&edt, shoaling_range_m)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -244,6 +196,519 @@ impl WaveTrainState {
     }
 }
 
+/// Immutable snapshot of a completed coastal distance-to-shore SDF texture and CPU query field
+/// built off-thread in a single O(N) EDT pass.
+#[derive(Clone)]
+pub(crate) struct CoastalSdfSnapshot {
+    pub(crate) bbox_sig: u64,
+    pub(crate) resolution: u32,
+    pub(crate) center_geo: (f64, f64),
+    pub(crate) half_span_m: f32,
+    pub(crate) has_water: bool,
+    pub(crate) tex: Option<Arc<RetainedTileTexture>>,
+    pub(crate) field: SurfaceDistanceField,
+    pub(crate) built_at: Instant,
+}
+
+/// Lock-minimal atomic publication store bridging background worker SDF builds and
+/// the strictly O(1) main-thread `on_ocean_surface` hook.
+///
+/// Write locks are held ONLY for an `Arc` pointer swap (~50 ns); rasterization and old-buffer
+/// deallocation always run completely outside every lock.
+#[derive(Default)]
+pub(crate) struct CoastalSdfStore {
+    snapshot: RwLock<Option<Arc<CoastalSdfSnapshot>>>,
+    imagery_index: RwLock<Option<Arc<IndexedTileImagery>>>,
+    imagery_content_sig: AtomicU64,
+    published_rev: AtomicU64,
+    refinement_pending: AtomicBool,
+}
+
+impl CoastalSdfStore {
+    #[inline]
+    pub(crate) fn snapshot(&self) -> Option<Arc<CoastalSdfSnapshot>> {
+        self.snapshot.read().ok().and_then(|g| g.clone())
+    }
+
+    #[inline]
+    pub(crate) fn imagery_index(&self) -> Option<Arc<IndexedTileImagery>> {
+        self.imagery_index.read().ok().and_then(|g| g.clone())
+    }
+
+    #[inline]
+    pub(crate) fn publish_imagery_if_changed(&self, indexed: &Arc<IndexedTileImagery>) {
+        let sig = indexed.content_sig;
+        if self.imagery_content_sig.load(Ordering::Acquire) == sig
+            && self.imagery_index.read().ok().is_some_and(|g| g.is_some())
+        {
+            return;
+        }
+        let old = if let Ok(mut guard) = self.imagery_index.write() {
+            self.imagery_content_sig.store(sig, Ordering::Release);
+            guard.replace(Arc::clone(indexed))
+        } else {
+            None
+        };
+        drop(old);
+    }
+
+    #[inline]
+    pub(crate) fn publish_snapshot(&self, snap: Arc<CoastalSdfSnapshot>, pending_refine: bool) {
+        let old = if let Ok(mut guard) = self.snapshot.write() {
+            guard.replace(snap)
+        } else {
+            None
+        };
+        self.refinement_pending
+            .store(pending_refine, Ordering::Release);
+        drop(old);
+    }
+
+    #[inline]
+    pub(crate) fn next_revision(&self) -> u64 {
+        self.published_rev.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    #[inline]
+    pub(crate) fn refinement_pending(&self) -> bool {
+        self.refinement_pending.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_refinement_pending(&self, pending: bool) {
+        self.refinement_pending.store(pending, Ordering::Release);
+    }
+}
+
+/// Lightweight handle cloned out of [`OceanWavesPlugin`] (or created standalone for
+/// [`SurfaceDistanceField`] queries) in <100 ns so the background worker can compute and
+/// publish the distance field completely outside `EarthPluginRegistry` locks.
+pub(crate) struct CoastalSdfWorkerHandle {
+    pub(crate) enabled: bool,
+    pub(crate) allow_2d: bool,
+    pub(crate) config: OceanWavesConfig,
+    pub(crate) tex_id: u64,
+    pub(crate) store: Arc<CoastalSdfStore>,
+}
+
+impl CoastalSdfWorkerHandle {
+    pub(crate) fn standalone_for_surface_field(
+        store: Arc<CoastalSdfStore>,
+        mut config: OceanWavesConfig,
+    ) -> Self {
+        config.coastal_shoaling = true;
+        Self {
+            enabled: true,
+            allow_2d: true,
+            config,
+            tex_id: 0,
+            store,
+        }
+    }
+}
+
+/// Worker-private motion-tracking state for throttling coastal SDF rebuilds during rapid pan/zoom.
+#[derive(Default)]
+pub(crate) struct CoastalSdfWorkerState {
+    last_pose_sig: u64,
+    last_move_at: Option<Instant>,
+    move_streak: u32,
+}
+
+#[inline]
+fn quantized_coastal_sdf_region(focus: Geodetic, dist_to_focus_m: f64) -> (f64, f64, f32) {
+    let raw_span = dist_to_focus_m * 2.4;
+    let span_q = if raw_span <= 2_048.0 {
+        2_048.0f32
+    } else if raw_span <= 6_144.0 {
+        6_144.0f32
+    } else {
+        16_384.0f32
+    };
+    // Coarse world-locked SDF tiers prevent zoom/pan shoreline popping across a bay/coastline.
+    let step_deg_lat = ((span_q as f64 * 0.25) / wgs84::A).to_degrees().max(1e-4);
+    let c_lat = (focus.lat_deg / step_deg_lat).round() * step_deg_lat;
+    let c_cos = c_lat.to_radians().cos().abs().max(0.20);
+    let step_deg_lon = (step_deg_lat / c_cos).max(1e-4);
+    let c_lon = wrap_longitude((focus.lon_deg / step_deg_lon).round() * step_deg_lon);
+    (c_lat, c_lon, span_q)
+}
+
+#[inline]
+fn geo_distance_approx_m(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dlat = (a.0 - b.0).to_radians() * wgs84::A;
+    let dlon_deg = wrap_longitude(a.1 - b.1);
+    let mean_cos = ((a.0 + b.0) * 0.5).to_radians().cos().abs().max(0.20);
+    let dlon = dlon_deg.to_radians() * wgs84::A * mean_cos;
+    dlat.hypot(dlon)
+}
+
+#[inline]
+fn lon_intervals_intersect(tile_lon0: f64, tile_lon1: f64, c_lon: f64, half_dlon: f64) -> bool {
+    if half_dlon >= 179.999 {
+        return true;
+    }
+    let lo = c_lon - half_dlon;
+    let hi = c_lon + half_dlon;
+    if lo < -180.0 {
+        (tile_lon1 >= -180.0 && tile_lon0 <= hi)
+            || (tile_lon1 >= lo + 360.0 && tile_lon0 <= 180.0)
+    } else if hi > 180.0 {
+        (tile_lon1 >= lo && tile_lon0 <= 180.0)
+            || (tile_lon1 >= -180.0 && tile_lon0 <= hi - 360.0)
+    } else {
+        tile_lon1 >= lo && tile_lon0 <= hi
+    }
+}
+
+#[inline]
+fn tile_intersects_coastal_bbox(
+    key: TileKey,
+    projection: TileProjection,
+    lat_min: f64,
+    lat_max: f64,
+    c_lon: f64,
+    half_dlon: f64,
+) -> bool {
+    let b = match projection {
+        TileProjection::WebMercator => tile_bounds_mercator(key),
+        TileProjection::Geographic4326 => tile_bounds(key),
+    };
+    if b.lat1 < lat_min || b.lat0 > lat_max {
+        return false;
+    }
+    lon_intervals_intersect(b.lon0, b.lon1, c_lon, half_dlon)
+}
+
+fn compute_coastal_sdf_bbox_sig(
+    c_lat: f64,
+    c_lon: f64,
+    span_q: f32,
+    shoaling_range_m: f32,
+    projection: TileProjection,
+    ground: Option<&GroundElevSnapshot>,
+    imagery: Option<&IndexedTileImagery>,
+) -> u64 {
+    let c_cos_lat = c_lat.to_radians().cos().abs().max(0.20);
+    let half_dlat = ((span_q as f64) / wgs84::A).to_degrees();
+    let half_dlon = ((span_q as f64) / (wgs84::A * c_cos_lat))
+        .to_degrees()
+        .min(180.0);
+    let lat_min = (c_lat - half_dlat).clamp(-84.9, 84.9);
+    let lat_max = (c_lat + half_dlat).clamp(-84.9, 84.9);
+
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x1000_0000_1b3);
+    };
+    mix((c_lat * 10_000.0).round() as i64 as u64);
+    mix((c_lon * 10_000.0).round() as i64 as u64);
+    mix((span_q * 10.0).round() as u64);
+    mix((shoaling_range_m * 10.0).round() as u64);
+    mix(match projection {
+        TileProjection::WebMercator => 1,
+        TileProjection::Geographic4326 => 2,
+    });
+
+    // Hash ONLY imagery tiles intersecting the active SDF bounding box.
+    mix(0x494D_4731);
+    if let Some(img) = imagery {
+        for (key, tex) in &img.tiles {
+            if tile_intersects_coastal_bbox(*key, projection, lat_min, lat_max, c_lon, half_dlon) {
+                mix(((key.level as u64) << 56) | ((key.x as u64) << 28) | (key.y as u64));
+                mix(tex.id);
+                mix(tex.revision);
+            }
+        }
+    }
+
+    // Hash ONLY elevation patches intersecting the active SDF bounding box.
+    mix(0x454C_4556);
+    if let Some(g) = ground {
+        for (key, elev_hash, _elev) in &g.patches {
+            if tile_intersects_coastal_bbox(*key, projection, lat_min, lat_max, c_lon, half_dlon) {
+                mix(((key.level as u64) << 56) | ((key.x as u64) << 28) | (key.y as u64));
+                mix(*elev_hash);
+            }
+        }
+    }
+
+    h
+}
+
+#[inline]
+fn camera_pose_sig_for_sdf(focus: Geodetic, dist_to_focus_m: f64) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in [
+        (focus.lat_deg * 100_000.0).round() as i64 as u64,
+        (focus.lon_deg * 100_000.0).round() as i64 as u64,
+        (dist_to_focus_m * 10.0).round() as u64,
+    ] {
+        h ^= v;
+        h = h.wrapping_mul(0x1000_0000_1b3);
+    }
+    h
+}
+
+/// Rasterizes a `target_res x target_res` coastal shoreline SDF completely lock-free using
+/// precomputed per-row Web Mercator `gy` (`target_res` trig calls total) and per-column `gx`
+/// combined with O(1) `HashMap` + zoom-bitmask elevation & imagery probing.
+fn rasterize_coastal_sdf_snapshot(
+    c_lat: f64,
+    c_lon: f64,
+    span_q: f32,
+    shoaling_range_m: f32,
+    target_res: u32,
+    bbox_sig: u64,
+    tex_id: u64,
+    revision: u64,
+    projection: TileProjection,
+    ground: Option<&GroundElevSnapshot>,
+    imagery: Option<&IndexedTileImagery>,
+    built_at: Instant,
+) -> CoastalSdfSnapshot {
+    let res = target_res as usize;
+    let c_cos_lat = c_lat.to_radians().cos().abs().max(0.20);
+    let cell_size_m = (2.0 * span_q) / (res as f32);
+
+    // Precompute latitude & normalized projection Y once per row (only `res` sin/ln calls total!).
+    let mut row_lat = vec![0.0f64; res];
+    let mut row_gy = vec![0.0f64; res];
+    for y in 0..res {
+        let vn = ((y as f64 + 0.5) / (res as f64) - 0.5) * 2.0 * (span_q as f64);
+        let lat = (c_lat + (vn / wgs84::A).to_degrees()).clamp(-84.9, 84.9);
+        row_lat[y] = lat;
+        row_gy[y] = tile_grid_y(projection, lat);
+    }
+
+    // Precompute longitude & normalized projection X once per column.
+    let mut col_lon = vec![0.0f64; res];
+    let mut col_gx = vec![0.0f64; res];
+    for x in 0..res {
+        let ve = ((x as f64 + 0.5) / (res as f64) - 0.5) * 2.0 * (span_q as f64);
+        let lon = wrap_longitude(c_lon + (ve / (wgs84::A * c_cos_lat)).to_degrees());
+        col_lon[x] = lon;
+        col_gx[x] = tile_grid_x(lon);
+    }
+
+    let mut water_grid = vec![0.0f32; res * res];
+    let mut any_water = false;
+    for y in 0..res {
+        let lat = row_lat[y];
+        let gy = row_gy[y];
+        let row_off = y * res;
+        for x in 0..res {
+            let lon = col_lon[x];
+            let gx = col_gx[x];
+            let elev = ground
+                .map(|s| s.sample_elevation_at_grid_m(gx, gy))
+                .unwrap_or(0.0);
+            let w = classify_non_land_water_indexed(lat, lon, gx, gy, elev, imagery);
+            if w > 0.05 {
+                any_water = true;
+            }
+            water_grid[row_off + x] = w;
+        }
+    }
+
+    let (tex, edt) = if any_water {
+        // Fast 3x3 majority despeckling preserves exact coastlines while healing isolated
+        // 1-2px surf-foam / shadow speckles that would otherwise introduce false distance spikes.
+        let mut cleaned = water_grid.clone();
+        for y in 1..res.saturating_sub(1) {
+            for x in 1..res.saturating_sub(1) {
+                let mut w_cnt = 0u8;
+                for dy in [y - 1, y, y + 1] {
+                    let row = dy * res;
+                    for dx in [x - 1, x, x + 1] {
+                        if water_grid[row + dx] >= 0.45 {
+                            w_cnt += 1;
+                        }
+                    }
+                }
+                let idx = y * res + x;
+                if w_cnt >= 6 {
+                    cleaned[idx] = water_grid[idx].max(0.88);
+                } else if w_cnt <= 3 {
+                    cleaned[idx] = water_grid[idx].min(0.12);
+                }
+            }
+        }
+        let edt = compute_surface_edt(&cleaned, res, res, cell_size_m, cell_size_m);
+        let tex = if tex_id != 0 {
+            let rgba = encode_edt_to_rgba8(&edt, shoaling_range_m);
+            Some(Arc::new(RetainedTileTexture {
+                id: tex_id,
+                revision,
+                width: target_res,
+                height: target_res,
+                rgba8: Arc::new(rgba),
+            }))
+        } else {
+            None
+        };
+        (tex, edt)
+    } else {
+        let edt = compute_surface_edt(&water_grid, res, res, cell_size_m, cell_size_m);
+        (None, edt)
+    };
+
+    let field = SurfaceDistanceField::from_edt_output(
+        c_lat,
+        c_lon,
+        span_q,
+        res,
+        res,
+        revision,
+        target_res < COASTAL_SDF_RES,
+        edt,
+    );
+
+    CoastalSdfSnapshot {
+        bbox_sig,
+        resolution: target_res,
+        center_geo: (c_lat, c_lon),
+        half_span_m: span_q,
+        has_water: any_water,
+        tex,
+        field,
+        built_at,
+    }
+}
+
+/// Runs coastal SDF evaluation & off-thread rasterization on the background worker thread
+/// **without holding any plugin mutex or ground-snapshot lock**.
+///
+/// Returns `true` ONLY when a brand-new [`CoastalSdfSnapshot`] was published to `handle.store`.
+pub(crate) fn update_coastal_sdf_off_thread(
+    handle: &CoastalSdfWorkerHandle,
+    worker_state: &mut CoastalSdfWorkerState,
+    input: &EarthInput,
+    ll: EarthLowLevelState,
+    idle_factor: f32,
+    ground: Option<&GroundElevSnapshot>,
+    imagery: Option<&Arc<IndexedTileImagery>>,
+) -> bool {
+    if !handle.enabled || !input.layers.terrain {
+        handle.store.set_refinement_pending(false);
+        return false;
+    }
+    if let Some(img) = imagery {
+        handle.store.publish_imagery_if_changed(img);
+    }
+
+    let alt_m = input.camera.altitude_m().max(2.0);
+    if !handle.config.coastal_shoaling
+        || alt_m >= 45_000.0
+        || (!handle.allow_2d && ll.map_2d_morph > 0.05)
+    {
+        handle.store.set_refinement_pending(false);
+        return false;
+    }
+
+    let focus = Geodetic::new(
+        input.camera.focus.lat_deg.clamp(-84.5, 84.5),
+        wrap_longitude(input.camera.focus.lon_deg),
+        0.0,
+    );
+    let dist_to_focus = input.camera.eye_distance_m().max(alt_m);
+    let shoaling_range_m = handle.config.shoaling_range_m.clamp(40.0, 2_000.0);
+    let (c_lat, c_lon, span_q) = quantized_coastal_sdf_region(focus, dist_to_focus);
+
+    let bbox_sig = compute_coastal_sdf_bbox_sig(
+        c_lat,
+        c_lon,
+        span_q,
+        shoaling_range_m,
+        input.tile_projection,
+        ground,
+        imagery.map(|a| a.as_ref()),
+    );
+
+    let now = Instant::now();
+    let pose_sig = camera_pose_sig_for_sdf(focus, dist_to_focus);
+    if pose_sig != worker_state.last_pose_sig {
+        if worker_state
+            .last_move_at
+            .is_some_and(|t| now.saturating_duration_since(t) < COASTAL_SDF_MOTION_WINDOW)
+        {
+            worker_state.move_streak = worker_state.move_streak.saturating_add(1);
+        } else {
+            worker_state.move_streak = 1;
+        }
+        worker_state.last_pose_sig = pose_sig;
+        worker_state.last_move_at = Some(now);
+    } else if idle_factor > 0.0
+        || worker_state
+            .last_move_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= COASTAL_SDF_MOTION_COOLDOWN)
+    {
+        worker_state.move_streak = 0;
+    }
+
+    let continuous_motion = worker_state.move_streak >= 2
+        && idle_factor <= 0.0
+        && worker_state
+            .last_move_at
+            .is_some_and(|t| now.saturating_duration_since(t) < COASTAL_SDF_MOTION_COOLDOWN);
+
+    let prev = handle.store.snapshot();
+    if let Some(ref p) = prev {
+        if p.bbox_sig == bbox_sig && p.resolution == COASTAL_SDF_RES {
+            handle.store.set_refinement_pending(false);
+            return false;
+        }
+    }
+
+    let target_res = match prev {
+        // Cold start / sync_now(): always build full 128x128 immediately on worker thread.
+        None => COASTAL_SDF_RES,
+        Some(ref p) if continuous_motion => {
+            let dist_from_cached = geo_distance_approx_m(p.center_geo, (focus.lat_deg, focus.lon_deg));
+            let still_covered =
+                (p.half_span_m - span_q).abs() < 1.0 && dist_from_cached < (p.half_span_m as f64) * 0.72;
+            if still_covered && now.saturating_duration_since(p.built_at) < COASTAL_SDF_MOTION_COOLDOWN {
+                // Throttled while actively moving and current cached SDF still covers focus.
+                handle.store.set_refinement_pending(true);
+                return false;
+            }
+            if p.bbox_sig == bbox_sig && p.resolution == COASTAL_SDF_DRAFT_RES {
+                // Already built a fresh 64x64 draft for this exact cell during motion; wait for settle.
+                handle.store.set_refinement_pending(true);
+                return false;
+            }
+            COASTAL_SDF_DRAFT_RES
+        }
+        Some(_) => COASTAL_SDF_RES,
+    };
+
+    let revision = handle.store.next_revision();
+    let mut snap_val = rasterize_coastal_sdf_snapshot(
+        c_lat,
+        c_lon,
+        span_q,
+        shoaling_range_m,
+        target_res,
+        bbox_sig,
+        handle.tex_id,
+        revision,
+        input.tile_projection,
+        ground,
+        imagery.map(|a| a.as_ref()),
+        now,
+    );
+    let completed_at = Instant::now();
+    snap_val.built_at = completed_at;
+    if worker_state.last_move_at.is_some() {
+        worker_state.last_move_at = Some(completed_at);
+    }
+    let snap = Arc::new(snap_val);
+    let pending_refine = target_res < COASTAL_SDF_RES;
+    handle.store.publish_snapshot(snap, pending_refine);
+    true
+}
+
 /// GPU-native physical ocean wave spectrum plugin with smooth dual-state wind cross-fading
 /// and optional coastal shoreline shoaling & periodic breaking surf.
 pub struct OceanWavesPlugin {
@@ -255,15 +720,8 @@ pub struct OceanWavesPlugin {
     /// Cross-fade progress (`0.0` = 100% `train_a`, `1.0` = 100% `train_b`).
     blend_t: f32,
     transition_active: bool,
-    imagery_snapshot: Option<Arc<LoadedTileImagerySnapshot>>,
-    imagery_rev: u64,
-    cached_sdf_sig: u64,
-    cached_sdf_rev: u64,
     coastal_sdf_tex_id: u64,
-    cached_sdf_tex: Option<Arc<RetainedTileTexture>>,
-    cached_sdf_center_geo: (f64, f64),
-    cached_sdf_half_span_m: f32,
-    cached_has_water: bool,
+    sdf_store: Arc<CoastalSdfStore>,
 }
 
 impl Default for OceanWavesPlugin {
@@ -278,15 +736,8 @@ impl Default for OceanWavesPlugin {
             train_b: train,
             blend_t: 0.0,
             transition_active: false,
-            imagery_snapshot: None,
-            imagery_rev: 1,
-            cached_sdf_sig: 0,
-            cached_sdf_rev: 1,
             coastal_sdf_tex_id: alloc_coastal_sdf_tex_id(),
-            cached_sdf_tex: None,
-            cached_sdf_center_geo: (0.0, 0.0),
-            cached_sdf_half_span_m: 1_500.0,
-            cached_has_water: true,
+            sdf_store: Arc::new(CoastalSdfStore::default()),
         }
     }
 }
@@ -307,6 +758,22 @@ impl OceanWavesPlugin {
         self.config_override.as_ref().unwrap_or(&input.ocean_waves)
     }
 
+    pub(crate) fn worker_sdf_handle(&self, input: &EarthInput) -> CoastalSdfWorkerHandle {
+        let cfg = self.effective_config(input).clone();
+        CoastalSdfWorkerHandle {
+            enabled: self.enabled && cfg.enabled,
+            allow_2d: false,
+            config: cfg,
+            tex_id: self.coastal_sdf_tex_id,
+            store: Arc::clone(&self.sdf_store),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn needs_coastal_sdf_refinement(&self) -> bool {
+        self.sdf_store.refinement_pending()
+    }
+
     fn altitude_visibility(alt_m: f64, map_2d_morph: f32) -> f32 {
         if map_2d_morph > 0.05 {
             return 0.0;
@@ -315,7 +782,11 @@ impl OceanWavesPlugin {
         1.0 - smoothstep_f32(1_200_000.0, 3_200_000.0, alt)
     }
 
-    fn target_wind(&self, cfg: &OceanWavesConfig, ctx_weather: Option<&crate::weather_api::WeatherSnapshot>) -> WindVector {
+    fn target_wind(
+        &self,
+        cfg: &OceanWavesConfig,
+        ctx_weather: Option<&crate::weather_api::WeatherSnapshot>,
+    ) -> WindVector {
         if cfg.sync_with_weather {
             if let Some(ws) = ctx_weather {
                 return ws.wind;
@@ -325,7 +796,13 @@ impl OceanWavesPlugin {
     }
 
     /// Smoothly advances wave phase clocks and cross-fades toward `target` wind with zero phase spin.
-    pub fn step_wind_state(&mut self, dt_s: f64, speed_mul: f32, transition_s: f32, target: WindVector) {
+    pub fn step_wind_state(
+        &mut self,
+        dt_s: f64,
+        speed_mul: f32,
+        transition_s: f32,
+        target: WindVector,
+    ) {
         let dt = dt_s.clamp(0.0, 0.15);
         let rate = speed_mul.max(0.05) as f64;
         let t_dir = {
@@ -443,13 +920,29 @@ impl EarthPlugin for OceanWavesPlugin {
     }
 
     fn on_world_build(&mut self, ctx: &mut EarthWorldBuildContext<'_>) {
-        if !self.enabled || !self.effective_config(ctx.input).enabled {
+        // In the standard worker pipeline (`RetainedTerrainBuilder::build_frame_with_idle`),
+        // coastal SDF generation runs outside all plugin locks right before `run_world_build`
+        // so the main UI thread never blocks on the plugin mutex.
+        if ctx.coastal_sdf_handled_off_thread {
             return;
         }
-        if let Some(snap) = ctx.imagery_snapshot {
-            self.imagery_snapshot = Some(Arc::new(snap.clone()));
-            self.imagery_rev = self.imagery_rev.wrapping_add(1).max(1);
+        let handle = self.worker_sdf_handle(ctx.input);
+        if !handle.enabled {
+            return;
         }
+        let owned_idx = ctx
+            .imagery_snapshot
+            .map(|s| Arc::new(IndexedTileImagery::from_snapshot(s)));
+        let mut local_state = CoastalSdfWorkerState::default();
+        update_coastal_sdf_off_thread(
+            &handle,
+            &mut local_state,
+            ctx.input,
+            ctx.low_level,
+            1.0,
+            ctx.ground_snapshot,
+            owned_idx.as_ref(),
+        );
     }
 
     fn on_ocean_surface(&mut self, ctx: &mut EarthOceanContext<'_>) -> Option<RetainedOceanSurface> {
@@ -503,138 +996,44 @@ impl EarthPlugin for OceanWavesPlugin {
 
         let dist_to_focus = ctx.input.camera.eye_distance_m().max(alt_m);
         let shoaling_range_m = cfg.shoaling_range_m.clamp(40.0, 2_000.0);
+        let (_c_lat, _c_lon, mut sdf_half_span_m) =
+            quantized_coastal_sdf_region(focus, dist_to_focus);
 
+        // Strictly O(1) main-thread read of the latest worker-published coastal SDF snapshot.
+        // Rasterization & EDT never run on the UI thread.
         let mut coastal_sdf = None;
-        let raw_span = dist_to_focus * 2.4;
-        let mut sdf_half_span_m = if raw_span <= 2_048.0 {
-            2_048.0f32
-        } else if raw_span <= 6_144.0 {
-            6_144.0f32
-        } else {
-            16_384.0f32
-        };
         let mut sdf_center_en_m = [0.0f32, 0.0f32];
 
-        // Opt-in coastal shoreline SDF texture (zero CPU cost when `coastal_shoaling == false`!).
         if cfg.coastal_shoaling && alt_m < 45_000.0 {
-            let res = COASTAL_SDF_RES as usize;
-            // Coarse world-locked SDF tiers prevent zoom/pan shoreline popping across a bay/coastline.
-            let span_q = sdf_half_span_m;
-            let step_deg_lat = ((span_q as f64 * 0.25) / wgs84::A).to_degrees().max(1e-4);
-            let c_lat = (focus.lat_deg / step_deg_lat).round() * step_deg_lat;
-            let c_cos = c_lat.to_radians().cos().abs().max(0.20);
-            let step_deg_lon = (step_deg_lat / c_cos).max(1e-4);
-            let c_lon = wrap_longitude((focus.lon_deg / step_deg_lon).round() * step_deg_lon);
-
-            let sig = {
-                let mut h = 0xcbf2_9ce4_8422_2325u64;
-                for v in [
-                    (c_lat * 10_000.0).round() as i64 as u64,
-                    (c_lon * 10_000.0).round() as i64 as u64,
-                    (span_q * 10.0).round() as u64,
-                    (shoaling_range_m * 10.0).round() as u64,
-                    self.imagery_rev,
-                ] {
-                    h ^= v;
-                    h = h.wrapping_mul(0x1000_0000_1b3);
-                }
-                h
-            };
-
-            if sig != self.cached_sdf_sig || self.cached_sdf_tex.is_none() {
-                self.cached_sdf_sig = sig;
-                self.cached_sdf_center_geo = (c_lat, c_lon);
-                self.cached_sdf_half_span_m = span_q;
-
-                let elev_guard = ctx.ground_snapshot.and_then(|l| l.read().ok());
-                let elev_ref = elev_guard.as_deref();
-                let img_ref = self.imagery_snapshot.as_deref();
-
-                let mut water_grid = vec![0.0f32; res * res];
-                let mut any_water = false;
-                let c_cos_lat = c_lat.to_radians().cos().abs().max(0.20);
-                let cell_size_m = (2.0 * span_q) / (res as f32);
-
-                for y in 0..res {
-                    let vn = ((y as f64 + 0.5) / (res as f64) - 0.5) * 2.0 * (span_q as f64);
-                    let lat = (c_lat + (vn / wgs84::A).to_degrees()).clamp(-84.9, 84.9);
-                    let row_off = y * res;
-                    for x in 0..res {
-                        let ve = ((x as f64 + 0.5) / (res as f64) - 0.5) * 2.0 * (span_q as f64);
-                        let lon = wrap_longitude(c_lon + (ve / (wgs84::A * c_cos_lat)).to_degrees());
-                        let elev = elev_ref.map(|s| s.sample_elevation_m(lat, lon)).unwrap_or(0.0);
-                        let w = classify_non_land_water(lat, lon, elev, img_ref);
-                        if w > 0.05 {
-                            any_water = true;
+            if let Some(snap) = self.sdf_store.snapshot() {
+                let dist_m =
+                    geo_distance_approx_m(snap.center_geo, (focus.lat_deg, focus.lon_deg));
+                if dist_m <= (snap.half_span_m as f64) * 2.5 {
+                    if snap.has_water {
+                        let (c_lat, c_lon) = snap.center_geo;
+                        let (c_world, _) = crate::geodesy::project_morphed_point_and_frame(
+                            c_lat, c_lon, 0.0, morph,
+                        );
+                        let rel_c = c_world.sub(origin_ecef);
+                        let mut rel_e = rel_c.dot(frame.east);
+                        if crate::geodesy::is_canonical_2d_morph(morph.map_2d_morph) {
+                            let world_circ = 2.0 * std::f64::consts::PI * wgs84::A;
+                            rel_e -= (rel_e / world_circ).round() * world_circ;
                         }
-                        water_grid[row_off + x] = w;
+                        sdf_center_en_m = [rel_e as f32, rel_c.dot(frame.north) as f32];
+                        sdf_half_span_m = snap.half_span_m;
+                        coastal_sdf = snap.tex.clone();
+                    } else if dist_m <= (snap.half_span_m as f64) * 0.85 {
+                        // Worker SDF already verified zero water across this bounding box.
+                        return None;
                     }
                 }
-                self.cached_has_water = any_water;
-                if any_water {
-                    // Fast 3x3 majority despeckling preserves exact coastlines while healing isolated
-                    // 1-2px surf-foam / boat / shadow speckles that would otherwise punch Moire rings.
-                    let mut cleaned = water_grid.clone();
-                    for y in 1..res.saturating_sub(1) {
-                        for x in 1..res.saturating_sub(1) {
-                            let mut w_cnt = 0u8;
-                            for dy in [y - 1, y, y + 1] {
-                                let row = dy * res;
-                                for dx in [x - 1, x, x + 1] {
-                                    if water_grid[row + dx] >= 0.45 {
-                                        w_cnt += 1;
-                                    }
-                                }
-                            }
-                            let idx = y * res + x;
-                            if w_cnt >= 6 {
-                                cleaned[idx] = water_grid[idx].max(0.88);
-                            } else if w_cnt <= 3 {
-                                cleaned[idx] = water_grid[idx].min(0.12);
-                            }
-                        }
-                    }
-                    let rgba = compute_coastal_sdf_grid(
-                        &cleaned,
-                        res,
-                        res,
-                        cell_size_m,
-                        shoaling_range_m,
-                    );
-                    self.cached_sdf_rev = self.cached_sdf_rev.wrapping_add(1).max(1);
-                    self.cached_sdf_tex = Some(Arc::new(RetainedTileTexture {
-                        id: self.coastal_sdf_tex_id,
-                        revision: self.cached_sdf_rev,
-                        width: res as u32,
-                        height: res as u32,
-                        rgba8: Arc::new(rgba),
-                    }));
-                } else {
-                    self.cached_sdf_tex = None;
-                }
-            }
-
-            if self.cached_has_water {
-                let (c_lat, c_lon) = self.cached_sdf_center_geo;
-                let (c_world, _) =
-                    crate::geodesy::project_morphed_point_and_frame(c_lat, c_lon, 0.0, morph);
-                let rel_c = c_world.sub(origin_ecef);
-                let mut rel_e = rel_c.dot(frame.east);
-                if crate::geodesy::is_canonical_2d_morph(morph.map_2d_morph) {
-                    let world_circ = 2.0 * std::f64::consts::PI * wgs84::A;
-                    rel_e -= (rel_e / world_circ).round() * world_circ;
-                }
-                sdf_center_en_m = [rel_e as f32, rel_c.dot(frame.north) as f32];
-                sdf_half_span_m = self.cached_sdf_half_span_m;
-                coastal_sdf = self.cached_sdf_tex.clone();
             }
         }
 
         if coastal_sdf.is_none() {
-            // Fast 5-point inland rejection check when coastal SDF is off or local focus is on a
-            // coastal hill looking out at the sea (saves fragment work over Denver/Sahara).
-            // Use >= 0.28 deg span (>1.5 texels of the 2048x1024 global land mask) plus loaded imagery
-            // so coastal beaches, bays (SF Bay), and narrow straits (Bosphorus) are never misclassified as inland.
+            // Fast O(1) 5-point inland rejection check when coastal SDF is off or warming up.
+            // Check the lock-free embedded land mask first before touching any shared snapshot.
             let span_deg = ((dist_to_focus * 2.5) / wgs84::A)
                 .to_degrees()
                 .clamp(0.28, 8.0);
@@ -645,19 +1044,25 @@ impl EarthPlugin for OceanWavesPlugin {
                 (focus.lat_deg, wrap_longitude(focus.lon_deg + span_deg / cos_lat)),
                 (focus.lat_deg, wrap_longitude(focus.lon_deg - span_deg / cos_lat)),
             ];
-            let img_ref = self.imagery_snapshot.as_deref();
-            let elev_guard = ctx.ground_snapshot.and_then(|l| l.read().ok());
-            let elev_ref = elev_guard.as_deref();
-            let any_sea = probe_pts.iter().any(|&(la, lo)| {
-                if sample_land_mask_at(la, lo) < 0.92 {
-                    return true;
+            let mut any_sea = probe_pts
+                .iter()
+                .any(|&(la, lo)| sample_land_mask_at(la, lo) < 0.92);
+            if !any_sea {
+                if let Some(img_idx) = self.sdf_store.imagery_index() {
+                    let elev_snap = ctx
+                        .ground_snapshot
+                        .and_then(|l| l.read().ok().map(|g| Arc::clone(&*g)));
+                    let elev_ref = elev_snap.as_deref();
+                    any_sea = probe_pts.iter().any(|&(la, lo)| {
+                        let gx = tile_grid_x(lo);
+                        let gy = tile_grid_y(img_idx.projection, la);
+                        let elev = elev_ref
+                            .map(|s| s.sample_elevation_at_grid_m(gx, gy))
+                            .unwrap_or(0.0);
+                        classify_non_land_water_indexed(la, lo, gx, gy, elev, Some(&img_idx)) > 0.08
+                    });
                 }
-                if img_ref.is_some() {
-                    let elev = elev_ref.map(|s| s.sample_elevation_m(la, lo)).unwrap_or(0.0);
-                    return classify_non_land_water(la, lo, elev, img_ref) > 0.08;
-                }
-                false
-            });
+            }
             if !any_sea {
                 return None;
             }
@@ -708,5 +1113,273 @@ impl EarthPlugin for OceanWavesPlugin {
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geodesy::EarthCamera;
+    use crate::scene::{EarthInput, SurfaceMode};
+    use crate::TileElevation;
+
+    fn solid_tex(id: u64, revision: u64, rgba: [u8; 4]) -> Arc<RetainedTileTexture> {
+        Arc::new(RetainedTileTexture {
+            id,
+            revision,
+            width: 4,
+            height: 4,
+            rgba8: Arc::new(rgba.repeat(16)),
+        })
+    }
+
+    fn coastal_input(lat: f64, lon: f64, alt_m: f64) -> EarthInput {
+        let mut input = EarthInput::default();
+        input.surface_mode = SurfaceMode::QuadtreeLod;
+        input.camera = EarthCamera {
+            focus: Geodetic::new(lat, lon, 0.0),
+            eye_offset_m: [0.0, 0.0, alt_m],
+            ..Default::default()
+        };
+        input.ocean_waves = OceanWavesConfig::enabled().with_coastal_shoaling(true);
+        input
+    }
+
+    #[test]
+    fn indexed_imagery_and_elevation_match_linear_scan_across_zoom_hierarchy() {
+        for projection in [TileProjection::WebMercator, TileProjection::Geographic4326] {
+            let root = TileKey::new(0, 0, 0);
+            let z2 = TileKey::new(2, 0, 1);
+            let z5 = TileKey::new(5, 5, 12);
+            let z8_antimeridian = TileKey::new(8, 255, 110);
+
+            let mut tiles = vec![
+                (root, solid_tex(1, 1, [10, 20, 30, 255])),
+                (z2, solid_tex(2, 1, [40, 50, 60, 255])),
+                (z5, solid_tex(3, 1, [70, 80, 90, 255])),
+                (z8_antimeridian, solid_tex(4, 1, [100, 110, 120, 255])),
+            ];
+            tiles.sort_by_key(|(k, _)| (std::cmp::Reverse(k.level), k.x, k.y));
+
+            let linear_snap = LoadedTileImagerySnapshot {
+                projection,
+                tiles: tiles.clone(),
+            };
+            let indexed = IndexedTileImagery::from_tiles(projection, tiles);
+
+            let elev_patches = vec![
+                (
+                    root,
+                    11u64,
+                    Arc::new(TileElevation {
+                        width: 2,
+                        height: 2,
+                        heights_m: vec![10.0; 4],
+                    }),
+                ),
+                (
+                    z5,
+                    22u64,
+                    Arc::new(TileElevation {
+                        width: 2,
+                        height: 2,
+                        heights_m: vec![250.0; 4],
+                    }),
+                ),
+            ];
+            let ground = GroundElevSnapshot::from_patches(projection, elev_patches);
+
+            for i in 0..100 {
+                let lat = -80.0 + (i as f64) * 1.6;
+                let lon = -179.8 + ((i * 37) % 360) as f64;
+                let expected = linear_snap.sample_rgba(lat, lon);
+                let actual = indexed.sample_rgba(lat, lon);
+                assert_eq!(
+                    actual, expected,
+                    "indexed imagery mismatch for {:?} at ({lat}, {lon})",
+                    projection
+                );
+                let gx = tile_grid_x(lon);
+                let gy = tile_grid_y(projection, lat);
+                assert_eq!(indexed.sample_rgba_at_grid(gx, gy), expected);
+
+                let elev = ground.sample_elevation_m(lat, lon);
+                assert_eq!(elev, ground.sample_elevation_at_grid_m(gx, gy));
+                // Inside z5, finer 250m elevation must win over root 10m.
+                if actual == Some([70, 80, 90, 255]) {
+                    assert!(
+                        (elev - 250.0).abs() < 1e-3,
+                        "finer elevation tile must override ancestor, got {elev}"
+                    );
+                } else {
+                    assert!((elev - 10.0).abs() < 1e-3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coastal_sdf_bbox_hash_skips_unchanged_and_non_intersecting_tiles() {
+        let plugin = OceanWavesPlugin::new();
+        let input = coastal_input(37.77, -122.65, 2_200.0);
+        let ll = input.low_level_state();
+        let handle = plugin.worker_sdf_handle(&input);
+        let mut state = CoastalSdfWorkerState::default();
+
+        // Tile intersecting San Francisco Bay (z=8, x=40, y=98) vs distant tile in Europe (z=8, x=132, y=88).
+        let sf_tile = TileKey::new(8, 40, 98);
+        let distant_tile = TileKey::new(8, 132, 88);
+        let ground = GroundElevSnapshot::default();
+
+        let img1 = Arc::new(IndexedTileImagery::from_tiles(
+            TileProjection::WebMercator,
+            vec![(sf_tile, solid_tex(100, 1, [20, 60, 110, 255]))],
+        ));
+        assert!(
+            update_coastal_sdf_off_thread(
+                &handle,
+                &mut state,
+                &input,
+                ll,
+                0.0,
+                Some(&ground),
+                Some(&img1),
+            ),
+            "initial build must generate 128x128 coastal SDF"
+        );
+        let snap1 = handle.store.snapshot().expect("initial sdf");
+        assert_eq!(snap1.resolution, COASTAL_SDF_RES);
+        let rev1 = snap1.tex.as_ref().expect("water tex").revision;
+
+        // Adding an unrelated distant tile outside the SDF bbox must NOT rebuild the SDF.
+        let mut tiles2 = vec![
+            (sf_tile, solid_tex(100, 1, [20, 60, 110, 255])),
+            (distant_tile, solid_tex(200, 7, [150, 130, 90, 255])),
+        ];
+        tiles2.sort_by_key(|(k, _)| (std::cmp::Reverse(k.level), k.x, k.y));
+        let img2 = Arc::new(IndexedTileImagery::from_tiles(
+            TileProjection::WebMercator,
+            tiles2,
+        ));
+        assert!(
+            !update_coastal_sdf_off_thread(
+                &handle,
+                &mut state,
+                &input,
+                ll,
+                0.0,
+                Some(&ground),
+                Some(&img2),
+            ),
+            "non-intersecting tile changes must hit coastal SDF bbox cache"
+        );
+        assert_eq!(
+            handle
+                .store
+                .snapshot()
+                .unwrap()
+                .tex
+                .as_ref()
+                .unwrap()
+                .revision,
+            rev1
+        );
+
+        // Updating the intersecting tile's revision MUST invalidate the bbox hash and rebuild.
+        let img3 = Arc::new(IndexedTileImagery::from_tiles(
+            TileProjection::WebMercator,
+            vec![(sf_tile, solid_tex(100, 2, [20, 60, 110, 255]))],
+        ));
+        assert!(
+            update_coastal_sdf_off_thread(
+                &handle,
+                &mut state,
+                &input,
+                ll,
+                0.0,
+                Some(&ground),
+                Some(&img3),
+            ),
+            "intersecting tile revision bump must rebuild coastal SDF"
+        );
+        let rev3 = handle
+            .store
+            .snapshot()
+            .unwrap()
+            .tex
+            .as_ref()
+            .unwrap()
+            .revision;
+        assert!(rev3 > rev1);
+    }
+
+    #[test]
+    fn coastal_sdf_motion_throttling_builds_draft_and_refines_on_settle() {
+        let plugin = OceanWavesPlugin::new();
+        let input0 = coastal_input(37.77, -122.65, 2_200.0);
+        let handle = plugin.worker_sdf_handle(&input0);
+        let mut state = CoastalSdfWorkerState::default();
+        let ground = GroundElevSnapshot::default();
+        let empty_img = Arc::new(IndexedTileImagery::from_tiles(
+            TileProjection::WebMercator,
+            Vec::new(),
+        ));
+
+        // 1. Cold start produces full 128x128 immediately.
+        assert!(update_coastal_sdf_off_thread(
+            &handle,
+            &mut state,
+            &input0,
+            input0.low_level_state(),
+            0.0,
+            Some(&ground),
+            Some(&empty_img),
+        ));
+        assert_eq!(handle.store.snapshot().unwrap().resolution, COASTAL_SDF_RES);
+        assert!(!handle.store.refinement_pending());
+
+        // 2. Second immediate camera move crossing cell while still inside coverage of prev SDF
+        //    is throttled (< 180ms cooldown) and marks refinement_pending.
+        let input_near = coastal_input(37.785, -122.65, 2_200.0);
+        let rebuilt_near = update_coastal_sdf_off_thread(
+            &handle,
+            &mut state,
+            &input_near,
+            input_near.low_level_state(),
+            0.0,
+            Some(&ground),
+            Some(&empty_img),
+        );
+        assert!(!rebuilt_near, "nearby motion within cooldown must throttle SDF rebuild");
+        assert!(handle.store.refinement_pending());
+
+        // 3. Rapidly panning out of cached SDF coverage during continuous motion builds fast 64x64 draft.
+        let input_far = coastal_input(37.90, -122.85, 2_200.0);
+        assert!(update_coastal_sdf_off_thread(
+            &handle,
+            &mut state,
+            &input_far,
+            input_far.low_level_state(),
+            0.0,
+            Some(&ground),
+            Some(&empty_img),
+        ));
+        let draft = handle.store.snapshot().unwrap();
+        assert_eq!(draft.resolution, COASTAL_SDF_DRAFT_RES);
+        assert!(handle.store.refinement_pending());
+
+        // 4. Settling (idle_factor > 0.0) refines the 64x64 draft back to full 128x128 cleanly.
+        assert!(update_coastal_sdf_off_thread(
+            &handle,
+            &mut state,
+            &input_far,
+            input_far.low_level_state(),
+            0.5,
+            Some(&ground),
+            Some(&empty_img),
+        ));
+        let refined = handle.store.snapshot().unwrap();
+        assert_eq!(refined.resolution, COASTAL_SDF_RES);
+        assert!(!handle.store.refinement_pending());
     }
 }

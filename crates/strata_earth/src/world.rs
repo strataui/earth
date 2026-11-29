@@ -6,7 +6,7 @@
 //! [`EarthMeshId`], while per-object placement, orientation, scale, live terrain clamping, and
 //! 3D/2.5D/2D surface morphing compile in `O(N)` into hardware-instanced [`RetainedGeoInstance`]s.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -731,6 +731,7 @@ pub struct EarthWorld {
     next_object_id: u64,
     revision: u64,
     meshes: BTreeMap<EarthMeshId, CompiledMeshEntry>,
+    pinned_meshes: HashSet<EarthMeshId>,
     primitive_cache: HashMap<PrimitiveCacheKey, EarthMeshId>,
     objects: BTreeMap<EarthObjectId, StoredObject>,
     cached_asset_list: Option<(u64, Arc<Vec<Arc<RetainedMeshAsset>>>)>,
@@ -743,6 +744,31 @@ impl Default for EarthWorld {
     }
 }
 
+fn extract_glb_material(parsed: &crate::gltf::WeatherMesh) -> EarthMaterial {
+    EarthMaterial {
+        color: Color::rgba(
+            (parsed.base_color_factor[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (parsed.base_color_factor[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (parsed.base_color_factor[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (parsed.base_color_factor[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ),
+        roughness: parsed.roughness_factor,
+        metalness: parsed.metallic_factor,
+        emissive: Color::rgba(
+            (parsed.emissive_factor[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (parsed.emissive_factor[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (parsed.emissive_factor[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            if parsed.emissive_factor.iter().any(|&c| c > 1e-4) {
+                255
+            } else {
+                0
+            },
+        ),
+        unlit: false,
+        albedo_texture: parsed.albedo_texture.clone(),
+    }
+}
+
 impl EarthWorld {
     /// Creates an empty [`EarthWorld`].
     pub fn new() -> Self {
@@ -750,6 +776,7 @@ impl EarthWorld {
             next_object_id: 1,
             revision: 1,
             meshes: BTreeMap::new(),
+            pinned_meshes: HashSet::new(),
             primitive_cache: HashMap::new(),
             objects: BTreeMap::new(),
             cached_asset_list: None,
@@ -779,8 +806,31 @@ impl EarthWorld {
         self.meshes.len()
     }
 
-    /// Registers a reusable local-space [`EarthGeometry`] and returns its [`EarthMeshId`].
-    pub fn register_mesh(&mut self, geometry: EarthGeometry) -> EarthMeshId {
+    /// Returns `true` if `mesh_id` is currently resident in this world's mesh table.
+    #[inline]
+    pub fn has_mesh(&self, mesh_id: EarthMeshId) -> bool {
+        self.meshes.contains_key(&mesh_id)
+    }
+
+    /// Pins a resident [`EarthMeshId`] so removing its last active object does not evict it.
+    pub fn pin_mesh(&mut self, mesh_id: EarthMeshId) -> bool {
+        if self.meshes.contains_key(&mesh_id) {
+            self.pinned_meshes.insert(mesh_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unpins `mesh_id` and immediately evicts it if no live objects currently reference it.
+    pub fn unregister_mesh(&mut self, mesh_id: EarthMeshId) -> bool {
+        let existed = self.meshes.contains_key(&mesh_id);
+        self.pinned_meshes.remove(&mesh_id);
+        self.evict_mesh_if_unreferenced(mesh_id);
+        existed
+    }
+
+    fn register_inline_mesh(&mut self, geometry: EarthGeometry) -> EarthMeshId {
         if let Some(key) = PrimitiveCacheKey::from_geometry(&geometry) {
             if let Some(&existing) = self.primitive_cache.get(&key) {
                 if self.meshes.contains_key(&existing) {
@@ -794,7 +844,17 @@ impl EarthWorld {
         self.insert_compiled_mesh(&geometry)
     }
 
-    /// Parses and registers a glTF 2.0 `.glb` mesh, returning an explicit error instead of
+    /// Registers and pins a reusable local-space [`EarthGeometry`] and returns its [`EarthMeshId`].
+    ///
+    /// Explicitly registered meshes stay resident even when all active instances referencing them
+    /// are temporarily removed, until [`Self::unregister_mesh`] or [`Self::clear`] is called.
+    pub fn register_mesh(&mut self, geometry: EarthGeometry) -> EarthMeshId {
+        let id = self.register_inline_mesh(geometry);
+        self.pinned_meshes.insert(id);
+        id
+    }
+
+    /// Parses, registers, and pins a glTF 2.0 `.glb` mesh, returning an explicit error instead of
     /// falling back to a placeholder triangle when the binary asset is malformed.
     pub fn register_glb_checked(
         &mut self,
@@ -802,13 +862,27 @@ impl EarthWorld {
         unit_scale_m: f64,
         anchor: ObjectAnchor,
     ) -> Result<EarthMeshId, String> {
+        let (id, _) = self.register_glb_with_material(bytes, unit_scale_m, anchor)?;
+        Ok(id)
+    }
+
+    /// Parses, registers, and pins a glTF 2.0 `.glb` mesh once, returning both its reusable
+    /// [`EarthMeshId`] and its extracted PBR [`EarthMaterial`] for instanced spawning.
+    pub fn register_glb_with_material(
+        &mut self,
+        bytes: &[u8],
+        unit_scale_m: f64,
+        anchor: ObjectAnchor,
+    ) -> Result<(EarthMeshId, EarthMaterial), String> {
         let parsed = crate::gltf::parse_glb_mesh(bytes)?;
+        let mat = extract_glb_material(&parsed);
         let id = alloc_global_mesh_id();
         let entry = build_glb_mesh_entry(id.0, 1, parsed, unit_scale_m, anchor);
         self.meshes.insert(id, entry);
+        self.pinned_meshes.insert(id);
         self.meshes_revision = self.meshes_revision.wrapping_add(1);
         self.cached_asset_list = None;
-        Ok(id)
+        Ok((id, mat))
     }
 
     /// Parses and spawns a glTF 2.0 `.glb` object at `position`, returning an error if parsing fails.
@@ -820,28 +894,7 @@ impl EarthWorld {
         anchor: ObjectAnchor,
     ) -> Result<EarthObjectId, String> {
         let parsed = crate::gltf::parse_glb_mesh(bytes)?;
-        let mat = EarthMaterial {
-            color: Color::rgba(
-                (parsed.base_color_factor[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (parsed.base_color_factor[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (parsed.base_color_factor[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (parsed.base_color_factor[3].clamp(0.0, 1.0) * 255.0).round() as u8,
-            ),
-            roughness: parsed.roughness_factor,
-            metalness: parsed.metallic_factor,
-            emissive: Color::rgba(
-                (parsed.emissive_factor[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (parsed.emissive_factor[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (parsed.emissive_factor[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                if parsed.emissive_factor.iter().any(|&c| c > 1e-4) {
-                    255
-                } else {
-                    0
-                },
-            ),
-            unlit: false,
-            albedo_texture: parsed.albedo_texture.clone(),
-        };
+        let mat = extract_glb_material(&parsed);
         let id = alloc_global_mesh_id();
         let entry = build_glb_mesh_entry(id.0, 1, parsed, unit_scale_m, anchor);
         self.meshes.insert(id, entry);
@@ -860,6 +913,9 @@ impl EarthWorld {
     }
 
     fn evict_mesh_if_unreferenced(&mut self, mesh_id: EarthMeshId) {
+        if self.pinned_meshes.contains(&mesh_id) {
+            return;
+        }
         let still_referenced = self.objects.values().any(|s| s.mesh_id == mesh_id);
         if !still_referenced && self.meshes.remove(&mesh_id).is_some() {
             self.primitive_cache.retain(|_, &mut mid| mid != mesh_id);
@@ -883,7 +939,7 @@ impl EarthWorld {
                     }
                     dynamic_polyline = Some((points.clone(), *radius_m, 0));
                 }
-                self.register_mesh(geom.clone())
+                self.register_inline_mesh(geom.clone())
             }
         };
 
@@ -930,6 +986,23 @@ impl EarthWorld {
 
     pub fn set_orientation(&mut self, id: EarthObjectId, orientation: GeoOrientation) -> bool {
         if let Some(s) = self.objects.get_mut(&id) {
+            s.object.orientation = orientation;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates both position and orientation of `id` in a single lookup.
+    pub fn set_pose(
+        &mut self,
+        id: EarthObjectId,
+        position: GeoPosition,
+        orientation: GeoOrientation,
+    ) -> bool {
+        if let Some(s) = self.objects.get_mut(&id) {
+            s.object.position = position;
             s.object.orientation = orientation;
             self.revision = self.revision.wrapping_add(1);
             true
@@ -1065,7 +1138,7 @@ impl EarthWorld {
             first_pos = points.first().copied();
             dynamic_polyline = Some((points.clone(), *radius_m, 0));
         }
-        let new_mesh_id = self.register_mesh(geometry.clone());
+        let new_mesh_id = self.register_inline_mesh(geometry.clone());
         if let Some(s) = self.objects.get_mut(&id) {
             if let Some(first) = first_pos {
                 s.object.position = first;
@@ -1095,11 +1168,30 @@ impl EarthWorld {
         if !self.objects.is_empty() || !self.meshes.is_empty() {
             self.objects.clear();
             self.meshes.clear();
+            self.pinned_meshes.clear();
             self.primitive_cache.clear();
             self.cached_asset_list = None;
             self.meshes_revision = self.meshes_revision.wrapping_add(1);
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+
+    /// Removes all spawned objects and evicts unreferenced inline meshes while keeping
+    /// explicitly registered/pinned [`EarthMeshId`] assets resident for future instancing.
+    pub fn clear_objects_preserving_meshes(&mut self) {
+        if self.objects.is_empty() {
+            return;
+        }
+        self.objects.clear();
+        let prev_mesh_len = self.meshes.len();
+        self.meshes.retain(|id, _| self.pinned_meshes.contains(id));
+        if self.meshes.len() != prev_mesh_len {
+            self.primitive_cache
+                .retain(|_, mid| self.meshes.contains_key(mid));
+            self.cached_asset_list = None;
+            self.meshes_revision = self.meshes_revision.wrapping_add(1);
+        }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (EarthObjectId, &EarthObject)> {
@@ -1305,6 +1397,7 @@ impl EarthWorld {
                 unlit: mat.unlit,
                 accent_mix,
                 albedo_texture: mat.albedo_texture.clone(),
+                ..Default::default()
             });
         }
 

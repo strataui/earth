@@ -27,7 +27,9 @@ use crate::precipitation::PrecipitationPlugin;
 use crate::satellites::{build_3d_satellites_meshes, SatelliteElement};
 use crate::scene::{EarthInput, EarthLowLevelState};
 use crate::weather_api::WeatherSnapshot;
-use crate::worker::{sample_tile_uv, GroundElevSnapshot};
+use crate::worker::{
+    sample_tile_uv_at_grid, tile_grid_x, tile_grid_y, GroundElevSnapshot,
+};
 
 /// Bitmask declaring which pipeline stages an [`EarthPlugin`] participates in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -165,28 +167,145 @@ impl Default for LoadedTileImagerySnapshot {
 impl LoadedTileImagerySnapshot {
     /// Samples the RGBA8 texel under `(lat_deg, lon_deg)` from the finest loaded tile, if any.
     pub fn sample_rgba(&self, lat_deg: f64, lon_deg: f64) -> Option<[u8; 4]> {
-        let lon_norm = (lon_deg + 180.0).rem_euclid(360.0) - 180.0;
+        if self.tiles.is_empty() {
+            return None;
+        }
+        let gx = tile_grid_x(lon_deg);
+        let gy = tile_grid_y(self.projection, lat_deg);
         for (tile, tex) in &self.tiles {
             if tex.width == 0 || tex.height == 0 {
                 continue;
             }
-            if let Some((u, v)) = sample_tile_uv(*tile, self.projection, lat_deg, lon_norm) {
-                let px = ((u * (tex.width as f32 - 1.0)).round() as usize)
-                    .min(tex.width as usize - 1);
-                let py = ((v * (tex.height as f32 - 1.0)).round() as usize)
-                    .min(tex.height as usize - 1);
-                let idx = (py * tex.width as usize + px) * 4;
-                if idx + 3 < tex.rgba8.len() {
-                    return Some([
-                        tex.rgba8[idx],
-                        tex.rgba8[idx + 1],
-                        tex.rgba8[idx + 2],
-                        tex.rgba8[idx + 3],
-                    ]);
+            if let Some((u, v)) = sample_tile_uv_at_grid(*tile, gx, gy) {
+                if let Some(rgba) = sample_tex_rgba(tex, u, v) {
+                    return Some(rgba);
                 }
             }
         }
         None
+    }
+}
+
+#[inline]
+fn sample_tex_rgba(tex: &RetainedTileTexture, u: f32, v: f32) -> Option<[u8; 4]> {
+    if tex.width == 0 || tex.height == 0 {
+        return None;
+    }
+    let px = ((u * (tex.width as f32 - 1.0)).round() as usize).min(tex.width as usize - 1);
+    let py = ((v * (tex.height as f32 - 1.0)).round() as usize).min(tex.height as usize - 1);
+    let idx = (py * tex.width as usize + px) * 4;
+    if idx + 3 < tex.rgba8.len() {
+        Some([
+            tex.rgba8[idx],
+            tex.rgba8[idx + 1],
+            tex.rgba8[idx + 2],
+            tex.rgba8[idx + 3],
+        ])
+    } else {
+        None
+    }
+}
+
+/// O(1) spatially indexed read-only imagery view probed by present zoom-level bitmask.
+pub(crate) struct IndexedTileImagery {
+    pub(crate) projection: TileProjection,
+    pub(crate) tiles: Vec<(TileKey, Arc<RetainedTileTexture>)>,
+    index: HashMap<TileKey, usize>,
+    level_mask: u32,
+    pub(crate) content_sig: u64,
+}
+
+impl IndexedTileImagery {
+    pub(crate) fn from_tiles(
+        projection: TileProjection,
+        tiles: Vec<(TileKey, Arc<RetainedTileTexture>)>,
+    ) -> Self {
+        let mut index = HashMap::with_capacity(tiles.len());
+        let mut level_mask = 0u32;
+        let mut content_sig = 0xcbf2_9ce4_8422_2325u64;
+        for (i, (key, tex)) in tiles.iter().enumerate() {
+            if tex.width == 0 || tex.height == 0 {
+                continue;
+            }
+            if key.level < 32 {
+                level_mask |= 1u32 << key.level;
+                index.entry(*key).or_insert(i);
+            }
+            let kbits = ((key.level as u64) << 56) | ((key.x as u64) << 28) | (key.y as u64);
+            content_sig ^= kbits;
+            content_sig = content_sig.wrapping_mul(0x1000_0000_1b3);
+            content_sig ^= tex.id;
+            content_sig = content_sig.wrapping_mul(0x1000_0000_1b3);
+            content_sig ^= tex.revision;
+            content_sig = content_sig.wrapping_mul(0x1000_0000_1b3);
+        }
+        Self {
+            projection,
+            tiles,
+            index,
+            level_mask,
+            content_sig,
+        }
+    }
+
+    pub(crate) fn from_snapshot(snap: &LoadedTileImagerySnapshot) -> Self {
+        let mut tiles = snap.tiles.clone();
+        tiles.sort_by_key(|(k, _)| (std::cmp::Reverse(k.level), k.x, k.y));
+        Self::from_tiles(snap.projection, tiles)
+    }
+
+    /// O(1) lookup using precomputed normalized grid coordinates `(gx, gy) in [0.0..=1.0]`.
+    #[inline]
+    pub(crate) fn sample_rgba_at_grid(&self, gx: f64, gy: f64) -> Option<[u8; 4]> {
+        let mut mask = self.level_mask;
+        while mask != 0 {
+            let level = (31 - mask.leading_zeros()) as u8;
+            mask &= !(1u32 << level);
+            let per_axis_u32 = 1u32 << level;
+            let per_axis = per_axis_u32 as f64;
+            let fx = gx * per_axis;
+            let fy = gy * per_axis;
+            let tx = (fx.floor() as u32).min(per_axis_u32 - 1);
+            let ty = (fy.floor() as u32).min(per_axis_u32 - 1);
+            if let Some(&idx) = self.index.get(&TileKey::new(level, tx, ty)) {
+                let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                if let Some(rgba) = sample_tex_rgba(&self.tiles[idx].1, u, v) {
+                    return Some(rgba);
+                }
+            }
+            // Exact tile-edge boundary fallback matching inclusive `[0.0..=1.0]` UV membership.
+            let on_x_edge = tx > 0 && (fx - tx as f64) == 0.0;
+            let on_y_edge = ty > 0 && (fy - ty as f64) == 0.0;
+            if on_x_edge {
+                if let Some(&idx) = self.index.get(&TileKey::new(level, tx - 1, ty)) {
+                    let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                    if let Some(rgba) = sample_tex_rgba(&self.tiles[idx].1, 1.0, v) {
+                        return Some(rgba);
+                    }
+                }
+            }
+            if on_y_edge {
+                if let Some(&idx) = self.index.get(&TileKey::new(level, tx, ty - 1)) {
+                    let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                    if let Some(rgba) = sample_tex_rgba(&self.tiles[idx].1, u, 1.0) {
+                        return Some(rgba);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// O(1) RGBA8 lookup computing normalized projection coordinates once.
+    #[inline]
+    pub(crate) fn sample_rgba(&self, lat_deg: f64, lon_deg: f64) -> Option<[u8; 4]> {
+        if self.level_mask == 0 {
+            return None;
+        }
+        let gx = tile_grid_x(lon_deg);
+        let gy = tile_grid_y(self.projection, lat_deg);
+        self.sample_rgba_at_grid(gx, gy)
     }
 }
 
@@ -312,6 +431,8 @@ pub struct EarthWorldBuildContext<'a> {
     pub dynamic_meshes: &'a mut Vec<RetainedDynamicMesh>,
     pub(crate) ground_snapshot: Option<&'a GroundElevSnapshot>,
     pub(crate) imagery_snapshot: Option<&'a LoadedTileImagerySnapshot>,
+    pub(crate) indexed_imagery: Option<&'a IndexedTileImagery>,
+    pub(crate) coastal_sdf_handled_off_thread: bool,
     pub(crate) tex_seen_ids: &'a mut HashSet<u64>,
     pub(crate) plugin_tex_cache: &'a mut HashMap<u64, CachedPluginTexEntry>,
     pub(crate) next_tex_id: &'a mut u64,
@@ -333,6 +454,9 @@ impl<'a> EarthWorldBuildContext<'a> {
 
     #[inline]
     pub fn sample_imagery_rgba(&self, lat_deg: f64, lon_deg: f64) -> Option<[u8; 4]> {
+        if let Some(idx) = self.indexed_imagery {
+            return idx.sample_rgba(lat_deg, lon_deg);
+        }
         self.imagery_snapshot
             .and_then(|s| s.sample_rgba(lat_deg, lon_deg))
     }
@@ -364,14 +488,16 @@ pub struct EarthDynamicOverlayContext<'a> {
     pub overlay_rev: u64,
     pub satellite_elements: &'a [SatelliteElement],
     pub weather_ids: &'a mut HashMap<u64, u64>,
-    pub(crate) ground_snapshot: Option<&'a RwLock<GroundElevSnapshot>>,
+    pub(crate) ground_snapshot: Option<&'a RwLock<Arc<GroundElevSnapshot>>>,
 }
 
 impl<'a> EarthDynamicOverlayContext<'a> {
     #[inline]
     pub fn sample_ground_elevation_m(&self, lat_deg: f64, lon_deg: f64) -> f64 {
-        self.ground_snapshot
-            .and_then(|lock| lock.read().ok().map(|s| s.sample_elevation_m(lat_deg, lon_deg)))
+        let snap = self
+            .ground_snapshot
+            .and_then(|lock| lock.read().ok().map(|s| Arc::clone(&*s)));
+        snap.map(|s| s.sample_elevation_m(lat_deg, lon_deg))
             .unwrap_or(0.0)
     }
 
@@ -388,14 +514,16 @@ pub struct EarthParticleContext<'a> {
     pub time_s: f64,
     /// Single coherent weather snapshot evaluated from [`crate::weather_api::BaseWeatherConfig`], if enabled.
     pub weather_snapshot: Option<WeatherSnapshot>,
-    pub(crate) ground_snapshot: Option<&'a RwLock<GroundElevSnapshot>>,
+    pub(crate) ground_snapshot: Option<&'a RwLock<Arc<GroundElevSnapshot>>>,
 }
 
 impl<'a> EarthParticleContext<'a> {
     #[inline]
     pub fn sample_ground_elevation_m(&self, lat_deg: f64, lon_deg: f64) -> f64 {
-        self.ground_snapshot
-            .and_then(|lock| lock.read().ok().map(|s| s.sample_elevation_m(lat_deg, lon_deg)))
+        let snap = self
+            .ground_snapshot
+            .and_then(|lock| lock.read().ok().map(|s| Arc::clone(&*s)));
+        snap.map(|s| s.sample_elevation_m(lat_deg, lon_deg))
             .unwrap_or(0.0)
     }
 
@@ -413,14 +541,16 @@ pub struct EarthOceanContext<'a> {
     pub overlay_rev: u64,
     /// Single coherent weather snapshot evaluated from [`crate::weather_api::BaseWeatherConfig`], if enabled.
     pub weather_snapshot: Option<WeatherSnapshot>,
-    pub(crate) ground_snapshot: Option<&'a RwLock<GroundElevSnapshot>>,
+    pub(crate) ground_snapshot: Option<&'a RwLock<Arc<GroundElevSnapshot>>>,
 }
 
 impl<'a> EarthOceanContext<'a> {
     #[inline]
     pub fn sample_ground_elevation_m(&self, lat_deg: f64, lon_deg: f64) -> f64 {
-        self.ground_snapshot
-            .and_then(|lock| lock.read().ok().map(|s| s.sample_elevation_m(lat_deg, lon_deg)))
+        let snap = self
+            .ground_snapshot
+            .and_then(|lock| lock.read().ok().map(|s| Arc::clone(&*s)));
+        snap.map(|s| s.sample_elevation_m(lat_deg, lon_deg))
             .unwrap_or(0.0)
     }
 

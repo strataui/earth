@@ -20,6 +20,8 @@ pub mod raycast;
 pub mod satellites;
 pub mod scene;
 pub mod skybox;
+pub mod spatial_seed;
+pub mod surface_field;
 pub mod tiles;
 pub mod weather_api;
 #[cfg(feature = "widget")]
@@ -56,6 +58,14 @@ pub use skybox::{
     project_hips_tiles_to_cubemap, vec_to_healpix_face_uv, HipsFrame, SpaceSkyboxQuality,
     SpaceSkyboxStore, SpaceSkyboxSurvey,
 };
+pub use spatial_seed::{
+    evaluate_closed_loop_pose, evaluate_corridor_loop_pose, evaluate_linear_drift_pose,
+    evaluate_polyline_motion_pose, geo_fbm_noise, geo_gradient_noise, hash_geo_seed,
+    scatter_cell_points, scatter_points_in_bounds, scatter_points_in_radius, seed_range_f64,
+    seed_unit_f64, splitmix64, ClosedLoopMotionConfig, CorridorMotionConfig, GeoCellGrid,
+    GeoCellId, GeoPose, GeoScatterConfig, GeoScatterSample,
+};
+pub use surface_field::{SurfaceDistanceField, SurfaceProximitySample};
 pub use basemap::{
     embedded_base_tile, encode_sebm_pack, BaseWorldMapPack, EarthDefaultTileSource,
     EmbeddedBaseMapSource, MAX_EMBEDDED_BASE_LEVEL,
@@ -73,22 +83,24 @@ pub use events::{
 };
 pub use geodesy::{
     build_tile_local_rtc_mesh, build_tile_local_rtc_mesh_morphed, clamp_latitude,
-    compute_seamless_25d_blend, compute_tile_sse, depth_range, ecef_to_geodetic, geodetic_to_ecef,
-    horizon_distance_m, is_canonical_2d_morph, is_tile_horizon_culled, is_tile_in_frustum,
-    level_for_altitude, mercator_gy_to_lat_deg, pick_geodetic, pick_geodetic_with_up,
-    project_morphed_point_and_frame, raycast_ellipsoid, resolve_tile_imagery,
-    retained_camera_uniforms, retained_camera_uniforms_for_morph, retained_camera_uniforms_with_up,
-    rte_gpu_relative_position, rte_relative_position_f32, screen_to_ray, screen_to_ray_for_morph,
-    screen_to_ray_with_up, split_dvec3_to_high_low, split_f64_to_high_low,
-    stabilized_surface_morph, tile_bounding_sphere, tile_bounding_sphere_projected,
-    tile_bounding_sphere_projected_with_altitude, tile_bounds, tile_bounds_mercator,
-    traverse_quadtree_lod, traverse_quadtree_lod_2d_flat, traverse_quadtree_lod_frustum6,
-    traverse_quadtree_lod_frustum6_projected, traverse_quadtree_lod_frustum6_projected_with_up,
+    compute_seamless_25d_blend, compute_tile_sse, depth_range, ecef_to_geodetic,
+    geodetic_bearing_deg, geodetic_delta_enu_m, geodetic_distance_m, geodetic_to_ecef,
+    heading_deg_from_enu, horizon_distance_m, is_canonical_2d_morph, is_tile_horizon_culled,
+    is_tile_in_frustum, level_for_altitude, mercator_gy_to_lat_deg, offset_geodetic_enu_m,
+    pick_geodetic, pick_geodetic_with_up, project_morphed_point_and_frame, raycast_ellipsoid,
+    resolve_tile_imagery, retained_camera_uniforms, retained_camera_uniforms_for_morph,
+    retained_camera_uniforms_with_up, rte_gpu_relative_position, rte_relative_position_f32,
+    screen_to_ray, screen_to_ray_for_morph, screen_to_ray_with_up, split_dvec3_to_high_low,
+    split_f64_to_high_low, stabilized_surface_morph, tile_bounding_sphere,
+    tile_bounding_sphere_projected, tile_bounding_sphere_projected_with_altitude, tile_bounds,
+    tile_bounds_mercator, traverse_quadtree_lod, traverse_quadtree_lod_2d_flat,
+    traverse_quadtree_lod_frustum6, traverse_quadtree_lod_frustum6_projected,
+    traverse_quadtree_lod_frustum6_projected_with_up,
     traverse_quadtree_lod_frustum6_with_elevation, traverse_quadtree_lod_frustum6_with_relief,
-    unproject_morphed_surface_lat_lon,
-    wrap_longitude, AltitudeMode, CameraPlacement, EarthCamera, Frustum6, GeoPosition, Geodetic,
-    IdleLodParams, LocalFrame, RteEyeUniforms, SurfaceMorphParams, TileKey, TileProjection,
-    TileTextureResolution, CANONICAL_2D_MORPH_THRESHOLD, GLOBE_ALTITUDE_M, MAX_QUADTREE_LEAVES,
+    unproject_morphed_surface_lat_lon, wrap_longitude, AltitudeMode, CameraPlacement, EarthCamera,
+    Frustum6, GeoPosition, Geodetic, IdleLodParams, LocalFrame, RteEyeUniforms, SurfaceMorphParams,
+    TileKey, TileProjection, TileTextureResolution, CANONICAL_2D_MORPH_THRESHOLD, GLOBE_ALTITUDE_M,
+    MAX_QUADTREE_LEAVES,
 };
 pub use gltf::{parse_glb_mesh, WeatherConfig, WeatherMesh};
 pub use ocean::{classify_non_land_water, compute_coastal_sdf_grid, OceanWavesPlugin};

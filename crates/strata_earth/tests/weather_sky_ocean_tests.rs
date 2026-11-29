@@ -321,3 +321,111 @@ fn ocean_wind_crossfade_is_monotonic_without_phase_jump_and_coastal_sdf_is_exact
     assert_eq!(sdf_tex.width, 128);
     assert_eq!(sdf_tex.height, 128);
 }
+
+#[test]
+fn coastal_shoaling_main_thread_is_o1_and_unchanged_pan_preserves_sdf_revision() {
+    let mut input = local_input(37.77, -122.65, 2_200.0);
+    input.ocean_waves = OceanWavesConfig::enabled().with_coastal_shoaling(true);
+    let mut vp = EarthViewport::new(&input, Box::new(MemoryTileSource::default()));
+    vp.sync_now();
+
+    let f0 = vp.retained_scene().snapshot_terrain().expect("coastal frame 0");
+    let oc0 = f0.ocean.as_ref().expect("coastal ocean 0");
+    let sdf0 = oc0.coastal_sdf.as_ref().expect("coastal SDF 0");
+    assert_eq!(sdf0.width, 128);
+    assert_eq!(sdf0.height, 128);
+    let rev0 = sdf0.revision;
+
+    // Repeated small camera updates inside the same quantized SDF cell with unchanged tiles
+    // must keep main-thread update_camera strictly O(1) and must NEVER bump coastal SDF revision.
+    let mut cam = input.camera;
+    let t0 = std::time::Instant::now();
+    for i in 0..200 {
+        cam.focus.lat_deg = 37.77 + ((i % 10) as f64) * 0.00005;
+        cam.focus.lon_deg = -122.65 + ((i % 7) as f64) * 0.00005;
+        vp.update_camera(&cam, 1280.0, 720.0);
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_millis() < 150,
+        "200 coastal-shoaling update_camera calls must be strictly O(1) on UI thread, took {:?}",
+        elapsed
+    );
+
+    vp.sync_now();
+    let f1 = vp.retained_scene().snapshot_terrain().expect("coastal frame 1");
+    let oc1 = f1.ocean.as_ref().expect("coastal ocean 1");
+    let sdf1 = oc1.coastal_sdf.as_ref().expect("coastal SDF 1");
+    assert_eq!(
+        sdf1.revision, rev0,
+        "worker builds with unchanged intersecting tiles inside same SDF cell must not rebuild coastal SDF"
+    );
+}
+
+#[test]
+fn surface_distance_field_opt_in_works_without_ocean_waves_and_shares_single_pass_with_shoaling() {
+    use strata_earth::{EarthViewMode, OceanWavesConfig};
+
+    // 1. With ocean_waves disabled, opt-in set_surface_distance_field_enabled(true) still builds
+    //    a valid SurfaceDistanceField off-thread in 3D and in low-altitude Mode2D.
+    let mut input = local_input(37.77, -122.65, 2_200.0);
+    input.ocean_waves = OceanWavesConfig::default();
+    assert!(!input.ocean_waves.enabled);
+    let mut vp = EarthViewport::new(&input, Box::new(MemoryTileSource::default()));
+    vp.sync_now();
+    assert!(
+        vp.surface_distance_field().is_none(),
+        "distance field must stay inactive by default when ocean_waves and opt-in are both off"
+    );
+
+    vp.set_surface_distance_field_enabled(true);
+    assert!(vp.surface_distance_field_enabled());
+    vp.sync_now();
+
+    let field_3d = vp
+        .surface_distance_field()
+        .expect("opt-in surface_distance_field must publish even when ocean_waves is off");
+    assert_eq!(field_3d.resolution(), (128, 128));
+    assert!(!field_3d.is_draft());
+    assert!(field_3d.cell_size_m() > 0.0);
+    assert!(field_3d.contains(37.77, -122.65));
+
+    let prox_in = vp.sample_surface_proximity(37.77, -122.65);
+    assert!(prox_in.cell_size_m > 0.0);
+    assert!(prox_in.edge_margin_m > 0.0);
+
+    // Fallback outside active window returns graceful point classification with distance_to_land_m: None.
+    let prox_far = vp.sample_surface_proximity(0.0, 0.0);
+    assert_eq!(prox_far.cell_size_m, 0.0);
+    assert!(prox_far.distance_to_land_m.is_none());
+
+    // Low-altitude Mode2D continues updating the distance field when explicitly opted in.
+    vp.set_view_mode_immediate(EarthViewMode::Mode2D);
+    vp.sync_now();
+    let field_2d = vp
+        .surface_distance_field()
+        .expect("opt-in surface_distance_field must remain available in Mode2D");
+    assert_eq!(field_2d.resolution(), (128, 128));
+
+    // 2. When ocean_waves.coastal_shoaling is enabled, EarthViewport::surface_distance_field()
+    //    automatically shares the exact same single off-thread EDT revision with zero duplicate builds.
+    let mut coast_in = local_input(37.77, -122.65, 2_200.0);
+    coast_in.ocean_waves = OceanWavesConfig::enabled().with_coastal_shoaling(true);
+    let vp_coast = EarthViewport::new(&coast_in, Box::new(MemoryTileSource::default()));
+    vp_coast.sync_now();
+    let f_coast = vp_coast
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("coastal frame");
+    let sdf_tex = f_coast
+        .ocean
+        .as_ref()
+        .and_then(|o| o.coastal_sdf.as_ref())
+        .expect("ocean coastal SDF texture");
+    let shared_field = vp_coast
+        .surface_distance_field()
+        .expect("surface_distance_field must be shared automatically when coastal_shoaling is on");
+    assert_eq!(shared_field.revision(), sdf_tex.revision);
+    assert_eq!(shared_field.resolution(), (sdf_tex.width, sdf_tex.height));
+}
+

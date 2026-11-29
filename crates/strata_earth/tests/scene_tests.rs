@@ -1685,3 +1685,123 @@ fn test_above_ground_cloud_ceiling_optics_gpu_buildings_graticule_object_labels_
         assert_eq!(view.view_mode(), EarthViewMode::Mode3D);
     }
 }
+
+#[test]
+fn test_pinned_shared_mesh_survives_despawn_respawn_and_set_pose() {
+    use strata_earth::{
+        EarthGeometry, EarthObject, EarthWorld, GeoOrientation, GeoPosition, Geodetic,
+        ObjectAnchor, SurfaceMorphParams, TileProjection,
+    };
+
+    // Minimal valid single-triangle GLB with explicit PBR baseColorFactor.
+    let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let indices: [u16; 3] = [0, 1, 2];
+    let mut bin = Vec::new();
+    for p in positions {
+        for v in p {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let idx_offset = bin.len();
+    for i in indices {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let json_str = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1,"material":0}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[0.2,0.6,0.8,1.0],"roughnessFactor":0.4,"metallicFactor":0.3}}}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":{},"byteLength":6}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},{{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}]}}"#,
+        bin.len(),
+        idx_offset
+    );
+    let mut json_bytes = json_str.into_bytes();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+
+    let mut world = EarthWorld::new();
+    let (glb_mesh, glb_mat) = world
+        .register_glb_with_material(&glb, 2.0, ObjectAnchor::Base)
+        .expect("register_glb_with_material ok");
+    assert!(world.has_mesh(glb_mesh));
+    assert!((glb_mat.roughness - 0.4).abs() < 1e-4);
+    assert!((glb_mat.metalness - 0.3).abs() < 1e-4);
+
+    let shared_prim = world.register_mesh(EarthGeometry::cube(12.0));
+    assert!(world.has_mesh(shared_prim));
+
+    // Spawn 10 instanced objects referencing the pinned GLB mesh and update poses in one call.
+    let mut ids = Vec::new();
+    for i in 0..10 {
+        let pos = GeoPosition::sea_level(37.75 + i as f64 * 0.001, -122.45, 0.0);
+        let oid = world.spawn(EarthObject::instanced(pos, glb_mesh).with_material(glb_mat.clone()));
+        assert!(world.set_pose(
+            oid,
+            GeoPosition::sea_level(37.75 + i as f64 * 0.001, -122.44, 0.0),
+            GeoOrientation::heading(45.0 + i as f64 * 10.0),
+        ));
+        ids.push(oid);
+    }
+
+    let morph = SurfaceMorphParams {
+        focus: Geodetic::new(37.75, -122.44, 0.0),
+        flat_blend: 0.0,
+        map_2d_morph: 0.0,
+        projection: TileProjection::default(),
+    };
+    let eye = strata_render::camera64::DVec3::new(0.0, 0.0, 7_000_000.0);
+    let (_, inst0) = world.compile_retained(eye, 900.0, 55.0, false, morph, &|_, _| 0.0);
+    assert_eq!(inst0.len(), 10);
+
+    // Despawn ALL 10 instances (simulating zoom-out): pinned meshes must stay resident!
+    for oid in ids.drain(..) {
+        assert!(world.remove(oid));
+    }
+    assert!(world.is_empty());
+    assert!(
+        world.has_mesh(glb_mesh),
+        "explicitly registered GLB mesh must remain resident after despawning all instances"
+    );
+    assert!(world.has_mesh(shared_prim));
+
+    // Respawn 10 instances (simulating zoom-in): all 10 must compile cleanly!
+    for i in 0..10 {
+        let pos = GeoPosition::sea_level(37.75 + i as f64 * 0.001, -122.44, 0.0);
+        ids.push(world.spawn(EarthObject::instanced(pos, glb_mesh).with_material(glb_mat.clone())));
+    }
+    // Also spawn an inline object, then call clear_objects_preserving_meshes().
+    let _inline = world.spawn(EarthObject::new(
+        GeoPosition::sea_level(37.76, -122.44, 0.0),
+        EarthGeometry::sphere(8.0),
+    ));
+    let (_, inst1) = world.compile_retained(eye, 900.0, 55.0, false, morph, &|_, _| 0.0);
+    assert_eq!(inst1.len(), 11);
+    assert_eq!(world.mesh_count(), 3);
+
+    world.clear_objects_preserving_meshes();
+    assert!(world.is_empty());
+    assert!(world.has_mesh(glb_mesh));
+    assert!(world.has_mesh(shared_prim));
+    assert_eq!(
+        world.mesh_count(),
+        2,
+        "clear_objects_preserving_meshes must evict inline mesh while keeping pinned meshes"
+    );
+
+    assert!(world.unregister_mesh(glb_mesh));
+    assert!(!world.has_mesh(glb_mesh));
+    assert!(world.unregister_mesh(shared_prim));
+    assert_eq!(world.mesh_count(), 0);
+}
+
