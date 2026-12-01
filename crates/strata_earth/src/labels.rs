@@ -1949,7 +1949,9 @@ impl LiveMapLabelStore {
         std::thread::Builder::new()
             .name("strata-earth-labels".to_string())
             .spawn(move || {
+                #[allow(unused_mut)]
                 let mut labels = Vec::new();
+                #[cfg(feature = "network")]
                 if let Ok(resp) = ureq::get(&url)
                     .timeout(std::time::Duration::from_secs(10))
                     .set("User-Agent", "strata-earth/0.1")
@@ -1958,6 +1960,10 @@ impl LiveMapLabelStore {
                     if let Ok(text) = resp.into_string() {
                         labels = parse_overpass_labels_json(&text);
                     }
+                }
+                #[cfg(not(feature = "network"))]
+                {
+                    let _ = &url;
                 }
                 let added = !labels.is_empty();
                 if let Ok(mut guard) = inner.lock() {

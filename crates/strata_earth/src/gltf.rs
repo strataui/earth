@@ -249,8 +249,22 @@ impl Default for ParsedGlbMaterial {
 }
 
 /// Parses all triangle mesh primitives, node transforms, UV coordinates, vertex colors,
-/// PBR materials, and embedded base-color textures from a glTF 2.0 binary `.glb` buffer.
+/// PBR materials, and embedded base-color textures from a glTF 2.0 binary `.glb` buffer
+/// into a single merged [`WeatherMesh`].
 pub fn parse_glb_mesh(bytes: &[u8]) -> Result<WeatherMesh, String> {
+    parse_glb_internal(bytes, false)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "glTF contained no valid triangle primitives".to_string())
+}
+
+/// Parses a glTF 2.0 binary `.glb` buffer into one [`WeatherMesh`] per distinct material slot,
+/// preserving separate PBR albedo textures and material parameters across multi-material assets.
+pub fn parse_glb_submeshes(bytes: &[u8]) -> Result<Vec<WeatherMesh>, String> {
+    parse_glb_internal(bytes, true)
+}
+
+fn parse_glb_internal(bytes: &[u8], split_by_material: bool) -> Result<Vec<WeatherMesh>, String> {
     if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
         return Err("invalid GLB header".to_string());
     }
@@ -473,14 +487,20 @@ pub fn parse_glb_mesh(bytes: &[u8]) -> Result<WeatherMesh, String> {
             Ok((bin, base, count, comp, stride, acc_type))
         };
 
-    let mut all_positions: Vec<[f32; 3]> = Vec::new();
-    let mut all_normals: Vec<[f32; 3]> = Vec::new();
-    let mut all_uvs: Vec<[f32; 2]> = Vec::new();
-    let mut all_colors: Vec<[f32; 4]> = Vec::new();
-    let mut has_any_custom_color = false;
-    let mut all_indices: Vec<u32> = Vec::new();
-    let mut primary_mat: Option<ParsedGlbMaterial> = None;
-    let mut primary_tex: Option<Arc<RetainedTileTexture>> = None;
+    struct GlbBucket {
+        positions: Vec<[f32; 3]>,
+        normals: Vec<[f32; 3]>,
+        uvs: Vec<[f32; 2]>,
+        colors: Vec<[f32; 4]>,
+        has_any_custom_color: bool,
+        indices: Vec<u32>,
+        primary_mat: Option<ParsedGlbMaterial>,
+        primary_tex: Option<Arc<RetainedTileTexture>>,
+    }
+    let mut buckets: std::collections::BTreeMap<usize, GlbBucket> =
+        std::collections::BTreeMap::new();
+    let mut tex_cache: std::collections::HashMap<usize, Option<Arc<RetainedTileTexture>>> =
+        std::collections::HashMap::new();
 
     for (mesh_idx, world_mat) in mesh_instances {
         let Some(Json::Object(mesh_obj)) = meshes.get(mesh_idx) else {
@@ -760,15 +780,35 @@ pub fn parse_glb_mesh(bytes: &[u8]) -> Result<WeatherMesh, String> {
             }
 
             // Material & COLOR_0
-            let mat = j_usize(j_field(prim, "material"))
+            let mat_idx_opt = j_usize(j_field(prim, "material"));
+            let mat = mat_idx_opt
                 .and_then(|mi| parsed_materials.get(mi).cloned())
                 .unwrap_or_default();
-            if primary_mat.is_none() {
-                primary_mat = Some(mat.clone());
+            let bucket_key = if split_by_material {
+                mat_idx_opt.unwrap_or(usize::MAX)
+            } else {
+                0
+            };
+            let bucket = buckets.entry(bucket_key).or_insert_with(|| GlbBucket {
+                positions: Vec::new(),
+                normals: Vec::new(),
+                uvs: Vec::new(),
+                colors: Vec::new(),
+                has_any_custom_color: false,
+                indices: Vec::new(),
+                primary_mat: None,
+                primary_tex: None,
+            });
+            if bucket.primary_mat.is_none() {
+                bucket.primary_mat = Some(mat.clone());
             }
-            if primary_tex.is_none() {
+            if bucket.primary_tex.is_none() {
                 if let Some(ti) = mat.base_color_tex_idx {
-                    primary_tex = decode_gltf_texture(ti);
+                    let cached = tex_cache
+                        .entry(ti)
+                        .or_insert_with(|| decode_gltf_texture(ti))
+                        .clone();
+                    bucket.primary_tex = cached;
                 }
             }
             let bcf = mat.base_color_factor;
@@ -777,7 +817,7 @@ pub fn parse_glb_mesh(bytes: &[u8]) -> Result<WeatherMesh, String> {
                 || (bcf[2] - 1.0).abs() > 1e-4
                 || (bcf[3] - 1.0).abs() > 1e-4
             {
-                has_any_custom_color = true;
+                bucket.has_any_custom_color = true;
             }
 
             let mut prim_colors: Vec<[f32; 4]> =
@@ -786,7 +826,7 @@ pub fn parse_glb_mesh(bytes: &[u8]) -> Result<WeatherMesh, String> {
                     let is_vec4 = ctype == "VEC4";
                     let mut out = Vec::with_capacity(ccount.min(pcount));
                     if ccount == pcount {
-                        has_any_custom_color = true;
+                        bucket.has_any_custom_color = true;
                         match ccomp {
                             5126 => {
                                 let min_s = if is_vec4 { 16 } else { 12 };
@@ -884,36 +924,46 @@ pub fn parse_glb_mesh(bytes: &[u8]) -> Result<WeatherMesh, String> {
                 prim_colors.resize(pcount, bcf);
             }
 
-            let base_v = all_positions.len() as u32;
-            all_positions.extend_from_slice(&prim_positions);
-            all_normals.extend_from_slice(&prim_normals);
-            all_uvs.extend_from_slice(&prim_uvs);
-            all_colors.extend_from_slice(&prim_colors);
-            all_indices.extend(prim_tri_indices.into_iter().map(|i| base_v + i));
+            let base_v = bucket.positions.len() as u32;
+            bucket.positions.extend_from_slice(&prim_positions);
+            bucket.normals.extend_from_slice(&prim_normals);
+            bucket.uvs.extend_from_slice(&prim_uvs);
+            bucket.colors.extend_from_slice(&prim_colors);
+            bucket
+                .indices
+                .extend(prim_tri_indices.into_iter().map(|i| base_v + i));
         }
     }
 
-    if all_positions.is_empty() || all_indices.is_empty() {
+    let mut meshes_out = Vec::with_capacity(buckets.len());
+    for (_, bucket) in buckets {
+        if bucket.positions.is_empty() || bucket.indices.is_empty() {
+            continue;
+        }
+        let pmat = bucket.primary_mat.unwrap_or_default();
+        meshes_out.push(WeatherMesh {
+            positions: bucket.positions,
+            normals: bucket.normals,
+            uvs: bucket.uvs,
+            vertex_colors: if bucket.has_any_custom_color {
+                Some(bucket.colors)
+            } else {
+                None
+            },
+            indices: bucket.indices,
+            albedo_texture: bucket.primary_tex,
+            base_color_factor: pmat.base_color_factor,
+            metallic_factor: pmat.metallic_factor,
+            roughness_factor: pmat.roughness_factor,
+            emissive_factor: pmat.emissive_factor,
+        });
+    }
+
+    if meshes_out.is_empty() {
         return Err("glTF contained no valid triangle primitives".to_string());
     }
 
-    let pmat = primary_mat.unwrap_or_default();
-    Ok(WeatherMesh {
-        positions: all_positions,
-        normals: all_normals,
-        uvs: all_uvs,
-        vertex_colors: if has_any_custom_color {
-            Some(all_colors)
-        } else {
-            None
-        },
-        indices: all_indices,
-        albedo_texture: primary_tex,
-        base_color_factor: pmat.base_color_factor,
-        metallic_factor: pmat.metallic_factor,
-        roughness_factor: pmat.roughness_factor,
-        emissive_factor: pmat.emissive_factor,
-    })
+    Ok(meshes_out)
 }
 
 /// Global and local atmospheric cloud-shell configuration (precipitation is configured separately

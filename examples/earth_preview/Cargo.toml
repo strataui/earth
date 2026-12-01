@@ -17,7 +17,7 @@ name = "earth_preview"
 path = "src/bin/earth_preview.rs"
 
 [dependencies]
-strata-earth = { workspace = true, features = ["widget"] }
+strata-earth = { workspace = true, features = ["widget", "ships"] }
 strata-layout = { workspace = true }
 strata-render = { workspace = true }
 strata-ui = { workspace = true }

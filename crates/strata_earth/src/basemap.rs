@@ -20,7 +20,10 @@ use crate::tiles::{
 /// Highest zoom level baked inside `assets/base_world_map.pack`.
 pub const MAX_EMBEDDED_BASE_LEVEL: u8 = 4;
 
+#[cfg(feature = "embedded-basemap")]
 const EMBEDDED_PACK: &[u8] = include_bytes!("../assets/base_world_map.pack");
+#[cfg(not(feature = "embedded-basemap"))]
+const EMBEDDED_PACK: &[u8] = &[];
 const PACK_MAGIC: &[u8; 8] = b"SEBM0001";
 
 #[derive(Clone)]
@@ -528,5 +531,25 @@ impl TileSource for EarthDefaultTileSource {
 
     fn set_tile_ready_callback(&mut self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.set_on_tile_ready(cb);
+    }
+}
+
+#[cfg(test)]
+mod basemap_feature_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_basemap_respects_feature_flag() {
+        let pack = BaseWorldMapPack::embedded_default();
+        #[cfg(feature = "embedded-basemap")]
+        assert!(
+            !pack.is_empty(),
+            "embedded-basemap feature should embed the SEBM0001 world map pack"
+        );
+        #[cfg(not(feature = "embedded-basemap"))]
+        assert!(
+            pack.is_empty(),
+            "disabling embedded-basemap must yield an empty fallback pack with zero bundled bytes"
+        );
     }
 }

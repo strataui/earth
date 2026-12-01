@@ -10,7 +10,10 @@ use strata_render::scene3d::{
     RetainedOceanSurface, RetainedOceanWaveTrain, RetainedTileTexture,
 };
 
-use crate::geodesy::{tile_bounds, tile_bounds_mercator, wgs84, wrap_longitude, Geodetic, TileKey, TileProjection};
+use crate::geodesy::{
+    geodetic_to_ecef, offset_geodetic_enu_m, tile_bounds, tile_bounds_mercator, wgs84,
+    wrap_longitude, Geodetic, LocalFrame, TileKey, TileProjection,
+};
 use crate::plugins::{
     sample_land_mask_at, EarthOceanContext, EarthPlugin, EarthPluginFrameContext, EarthPluginHooks,
     EarthWorldBuildContext, IndexedTileImagery, LoadedTileImagerySnapshot,
@@ -20,8 +23,15 @@ use crate::weather_api::WindVector;
 use crate::worker::{tile_grid_x, tile_grid_y, GroundElevSnapshot};
 
 static NEXT_COASTAL_SDF_TEX_ID: AtomicU64 = AtomicU64::new(0xE47A_1000);
-const COASTAL_SDF_RES: u32 = 128;
-const COASTAL_SDF_DRAFT_RES: u32 = 64;
+pub(crate) const COASTAL_SDF_RES: u32 = 256;
+const COASTAL_SDF_DRAFT_RES: u32 = 128;
+/// World-locked coastal SDF half-span tiers (metres). At 256x256, Tier 0 yields 8 m/texel.
+pub const COASTAL_SDF_SPAN_TIERS_M: [f32; 4] = [1_024.0, 2_560.0, 6_144.0, 16_384.0];
+const COASTAL_SDF_TIER_MIDPOINTS_M: [f64; 3] = [1_600.0, 4_000.0, 10_240.0];
+/// 1.132 up / (1 / 1.132) down = 1.281x deadband preventing zoom-boundary oscillation.
+const COASTAL_SDF_HYSTERESIS_FACTOR: f64 = 1.132;
+/// Maximum number of Poisson-spaced coastal cliff wave-impact emitters extracted per SDF frame.
+pub const MAX_CLIFF_SPLASH_EMITTERS: usize = 256;
 const COASTAL_SDF_MOTION_COOLDOWN: Duration = Duration::from_millis(180);
 const COASTAL_SDF_MOTION_WINDOW: Duration = Duration::from_millis(220);
 
@@ -134,6 +144,44 @@ pub(crate) fn classify_non_land_water_indexed(
     classify_water_pixel(land_r, elev_m, elev_fade, rgba)
 }
 
+/// Deterministic scale-capped 4-tap filtered water classifier used for 256x256 coastal SDF builds.
+#[inline]
+pub(crate) fn classify_non_land_water_filtered(
+    lat_deg: f64,
+    lon_deg: f64,
+    gx: f64,
+    gy: f64,
+    elev_m: f64,
+    imagery: Option<&IndexedTileImagery>,
+    max_imagery_level: u8,
+) -> f32 {
+    let land_r = sample_land_mask_at(lat_deg, lon_deg);
+    if land_r >= 0.95 && elev_m > 1.2 {
+        return 0.0;
+    }
+    if elev_m > 2.2 {
+        return 0.0;
+    }
+    let elev_fade = 1.0 - smoothstep_f32(0.25, 1.9, elev_m as f32);
+    if elev_fade <= 0.01 {
+        return 0.0;
+    }
+    if land_r <= 0.07 {
+        return elev_fade;
+    }
+    let rgba = imagery.and_then(|snap| snap.sample_rgba_filtered_at_level(gx, gy, max_imagery_level));
+    classify_water_pixel(land_r, elev_m, elev_fade, rgba)
+}
+
+/// Computes the deterministic maximum imagery zoom level appropriate for an SDF texel footprint.
+#[inline]
+pub(crate) fn sdf_imagery_level_cap(c_lat_deg: f64, cell_size_m: f32) -> u8 {
+    let cos_lat = c_lat_deg.to_radians().cos().abs().max(0.20);
+    let meters_per_tile_px_z0 = (2.0 * std::f64::consts::PI * wgs84::A * cos_lat) / 256.0;
+    let ratio = (meters_per_tile_px_z0 / (cell_size_m as f64).max(1.0)).max(1.0);
+    (ratio.log2().ceil() as i32).clamp(2, 18) as u8
+}
+
 use crate::surface_field::{compute_surface_edt, SurfaceDistanceField, SurfaceEdtOutput};
 
 fn encode_edt_to_rgba8(edt: &SurfaceEdtOutput, shoaling_range_m: f32) -> Vec<u8> {
@@ -196,6 +244,44 @@ impl WaveTrainState {
     }
 }
 
+/// Single coastal cliff / mountain-side wave-impact emitter extracted dynamically from
+/// live heightmap relief at the shoreline interface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CliffSplashEmitter {
+    /// Geodetic latitude (degrees) at the shoreline-cliff base.
+    pub lat_deg: f64,
+    /// Geodetic longitude (degrees) at the shoreline-cliff base.
+    pub lon_deg: f64,
+    /// ECEF world position (metres) at `0.0 m` sea level.
+    pub ecef_pos: [f64; 3],
+    /// Outward seaward horizontal unit normal in local ENU `[east, north]`.
+    pub seaward_en: [f32; 2],
+    /// Normalized cliff steepness in `[0.0..=1.0]`.
+    pub steepness: f32,
+    /// Detected inland rise height in metres (`>= 8.0 m`).
+    pub cliff_height_m: f32,
+    /// Swell exposure factor in `[0.0..=1.0]`.
+    pub wave_exposure: f32,
+    /// Deterministic phase offset in `[0.0..=1.0]` for natural wave-burst staggering.
+    pub phase_seed: f32,
+}
+
+/// Packed `256x256` coastal relief map paired with up to 256 Poisson-spaced cliff wave-impact
+/// emitters. Strictly zeroed/empty whenever heightmap elevation is disabled.
+#[derive(Clone)]
+pub struct CoastalReliefSnapshot {
+    pub revision: u64,
+    pub resolution: u32,
+    pub center_geo: (f64, f64),
+    pub half_span_m: f32,
+    /// Packed RGBA8 texels matching the active coastal SDF bounds:
+    /// `R` = cliff steepness, `G` = cliff height (`120 m -> 255`),
+    /// `B` = wave exposure, `A` = beach slope.
+    pub relief_rgba8: Arc<Vec<u8>>,
+    /// Poisson-spaced cliff impact points (`inland_rise_m >= 8 m`, `slope >= 22 deg`).
+    pub cliff_emitters: Arc<Vec<CliffSplashEmitter>>,
+}
+
 /// Immutable snapshot of a completed coastal distance-to-shore SDF texture and CPU query field
 /// built off-thread in a single O(N) EDT pass.
 #[derive(Clone)]
@@ -206,6 +292,7 @@ pub(crate) struct CoastalSdfSnapshot {
     pub(crate) half_span_m: f32,
     pub(crate) has_water: bool,
     pub(crate) tex: Option<Arc<RetainedTileTexture>>,
+    pub(crate) relief: Option<Arc<CoastalReliefSnapshot>>,
     pub(crate) field: SurfaceDistanceField,
     pub(crate) built_at: Instant,
 }
@@ -307,30 +394,96 @@ impl CoastalSdfWorkerHandle {
     }
 }
 
-/// Worker-private motion-tracking state for throttling coastal SDF rebuilds during rapid pan/zoom.
+/// Worker-private motion-tracking & zoom-hysteresis state for deterministic coastal SDF builds.
 #[derive(Default)]
 pub(crate) struct CoastalSdfWorkerState {
     last_pose_sig: u64,
     last_move_at: Option<Instant>,
     move_streak: u32,
+    last_span_tier: Option<usize>,
+}
+
+/// Deterministic `1.28x`-hysteresis tier selection across `[1024, 2560, 6144, 16384] m` half-spans.
+pub fn select_coastal_sdf_span_tier(raw_span_m: f64, prev_tier: Option<usize>) -> (usize, f32) {
+    let span = raw_span_m.max(1.0);
+    let mut tier = match prev_tier {
+        Some(t) => t.min(COASTAL_SDF_SPAN_TIERS_M.len() - 1),
+        None => {
+            if span <= COASTAL_SDF_TIER_MIDPOINTS_M[0] {
+                0
+            } else if span <= COASTAL_SDF_TIER_MIDPOINTS_M[1] {
+                1
+            } else if span <= COASTAL_SDF_TIER_MIDPOINTS_M[2] {
+                2
+            } else {
+                3
+            }
+        }
+    };
+    while tier + 1 < COASTAL_SDF_SPAN_TIERS_M.len()
+        && span > COASTAL_SDF_TIER_MIDPOINTS_M[tier] * COASTAL_SDF_HYSTERESIS_FACTOR
+    {
+        tier += 1;
+    }
+    while tier > 0
+        && span < COASTAL_SDF_TIER_MIDPOINTS_M[tier - 1] / COASTAL_SDF_HYSTERESIS_FACTOR
+    {
+        tier -= 1;
+    }
+    (tier, COASTAL_SDF_SPAN_TIERS_M[tier])
+}
+
+/// Anchors the coastal SDF around the camera eye advanced forward along horizontal view direction
+/// by `(eye_alt_m * tan(tilt)).clamp(0.0, half_span_m * 0.42)` so the camera eye stays inside
+/// the high-resolution core while looking across beaches and sea cliffs.
+pub(crate) fn camera_anchored_coastal_sdf_center(
+    input: &EarthInput,
+    half_span_m: f32,
+) -> Geodetic {
+    let (eye_geo, _eye_ecef, fwd_ecef, _right_ecef, _up_ecef) = input.camera.eye_pose_ecef(None);
+    let base_lat = eye_geo.lat_deg.clamp(-84.5, 84.5);
+    let base_lon = wrap_longitude(eye_geo.lon_deg);
+    let frame = LocalFrame::at(base_lat, base_lon);
+    let fe = fwd_ecef[0] * frame.east.x + fwd_ecef[1] * frame.east.y + fwd_ecef[2] * frame.east.z;
+    let fn_ =
+        fwd_ecef[0] * frame.north.x + fwd_ecef[1] * frame.north.y + fwd_ecef[2] * frame.north.z;
+    let fu = fwd_ecef[0] * frame.up.x + fwd_ecef[1] * frame.up.y + fwd_ecef[2] * frame.up.z;
+    let horiz = fe.hypot(fn_);
+    let base = Geodetic::new(base_lat, base_lon, 0.0);
+    if horiz <= 1e-4 {
+        return base;
+    }
+    let eye_alt_m = eye_geo.height_m.max(input.camera.altitude_m()).max(2.0);
+    let tan_tilt = (horiz / (-fu).max(0.22)).clamp(0.0, 4.5);
+    let lead_m = (eye_alt_m * tan_tilt).clamp(0.0, (half_span_m as f64) * 0.42);
+    let shifted = offset_geodetic_enu_m(base, (fe / horiz) * lead_m, (fn_ / horiz) * lead_m, 0.0);
+    Geodetic::new(
+        shifted.lat_deg.clamp(-84.5, 84.5),
+        wrap_longitude(shifted.lon_deg),
+        0.0,
+    )
+}
+
+#[inline]
+fn quantized_coastal_sdf_region_with_tier(
+    anchor: Geodetic,
+    raw_span_m: f64,
+    prev_tier: Option<usize>,
+) -> (f64, f64, f32, usize) {
+    let (tier, span_q) = select_coastal_sdf_span_tier(raw_span_m, prev_tier);
+    // World-locked SDF grid quantization prevents pan/zoom shoreline jumping across cells.
+    let step_deg_lat = ((span_q as f64 * 0.25) / wgs84::A).to_degrees().max(1e-4);
+    let c_lat = (anchor.lat_deg / step_deg_lat).round() * step_deg_lat;
+    let c_cos = c_lat.to_radians().cos().abs().max(0.20);
+    let step_deg_lon = (step_deg_lat / c_cos).max(1e-4);
+    let c_lon = wrap_longitude((anchor.lon_deg / step_deg_lon).round() * step_deg_lon);
+    (c_lat, c_lon, span_q, tier)
 }
 
 #[inline]
 fn quantized_coastal_sdf_region(focus: Geodetic, dist_to_focus_m: f64) -> (f64, f64, f32) {
-    let raw_span = dist_to_focus_m * 2.4;
-    let span_q = if raw_span <= 2_048.0 {
-        2_048.0f32
-    } else if raw_span <= 6_144.0 {
-        6_144.0f32
-    } else {
-        16_384.0f32
-    };
-    // Coarse world-locked SDF tiers prevent zoom/pan shoreline popping across a bay/coastline.
-    let step_deg_lat = ((span_q as f64 * 0.25) / wgs84::A).to_degrees().max(1e-4);
-    let c_lat = (focus.lat_deg / step_deg_lat).round() * step_deg_lat;
-    let c_cos = c_lat.to_radians().cos().abs().max(0.20);
-    let step_deg_lon = (step_deg_lat / c_cos).max(1e-4);
-    let c_lon = wrap_longitude((focus.lon_deg / step_deg_lon).round() * step_deg_lon);
+    let (c_lat, c_lon, span_q, _) =
+        quantized_coastal_sdf_region_with_tier(focus, dist_to_focus_m * 2.4, None);
     (c_lat, c_lon, span_q)
 }
 
@@ -386,6 +539,8 @@ fn compute_coastal_sdf_bbox_sig(
     span_q: f32,
     shoaling_range_m: f32,
     projection: TileProjection,
+    elevation_enabled: bool,
+    max_imagery_level: u8,
     ground: Option<&GroundElevSnapshot>,
     imagery: Option<&IndexedTileImagery>,
 ) -> u64 {
@@ -410,12 +565,33 @@ fn compute_coastal_sdf_bbox_sig(
         TileProjection::WebMercator => 1,
         TileProjection::Geographic4326 => 2,
     });
+    mix(u64::from(elevation_enabled));
+    mix(max_imagery_level as u64);
 
-    // Hash ONLY imagery tiles intersecting the active SDF bounding box.
+    // Hash ONLY imagery tiles intersecting the active SDF bbox up to the deterministic
+    // cell-footprint level cap so streaming z=18 tiles never thrash or flip coarse SDF cells.
     mix(0x494D_4731);
     if let Some(img) = imagery {
-        for (key, tex) in &img.tiles {
+        let mut any_at_or_below = false;
+        let mut min_over_level = u8::MAX;
+        for (key, _) in &img.tiles {
             if tile_intersects_coastal_bbox(*key, projection, lat_min, lat_max, c_lon, half_dlon) {
+                if key.level <= max_imagery_level {
+                    any_at_or_below = true;
+                } else {
+                    min_over_level = min_over_level.min(key.level);
+                }
+            }
+        }
+        let eff_cap = if any_at_or_below || min_over_level == u8::MAX {
+            max_imagery_level
+        } else {
+            min_over_level
+        };
+        for (key, tex) in &img.tiles {
+            if key.level <= eff_cap
+                && tile_intersects_coastal_bbox(*key, projection, lat_min, lat_max, c_lon, half_dlon)
+            {
                 mix(((key.level as u64) << 56) | ((key.x as u64) << 28) | (key.y as u64));
                 mix(tex.id);
                 mix(tex.revision);
@@ -423,13 +599,15 @@ fn compute_coastal_sdf_bbox_sig(
         }
     }
 
-    // Hash ONLY elevation patches intersecting the active SDF bounding box.
+    // Hash ONLY elevation patches intersecting the active SDF bounding box when elevation is enabled.
     mix(0x454C_4556);
-    if let Some(g) = ground {
-        for (key, elev_hash, _elev) in &g.patches {
-            if tile_intersects_coastal_bbox(*key, projection, lat_min, lat_max, c_lon, half_dlon) {
-                mix(((key.level as u64) << 56) | ((key.x as u64) << 28) | (key.y as u64));
-                mix(*elev_hash);
+    if elevation_enabled {
+        if let Some(g) = ground {
+            for (key, elev_hash, _elev) in &g.patches {
+                if tile_intersects_coastal_bbox(*key, projection, lat_min, lat_max, c_lon, half_dlon) {
+                    mix(((key.level as u64) << 56) | ((key.x as u64) << 28) | (key.y as u64));
+                    mix(*elev_hash);
+                }
             }
         }
     }
@@ -454,6 +632,180 @@ fn camera_pose_sig_for_sdf(focus: Geodetic, dist_to_focus_m: f64) -> u64 {
 /// Rasterizes a `target_res x target_res` coastal shoreline SDF completely lock-free using
 /// precomputed per-row Web Mercator `gy` (`target_res` trig calls total) and per-column `gx`
 /// combined with O(1) `HashMap` + zoom-bitmask elevation & imagery probing.
+/// Builds the packed coastal relief RGBA8 texture and up to `MAX_CLIFF_SPLASH_EMITTERS`
+/// Poisson-spaced sea-cliff wave-impact emitters from live DEM samples along the shoreline.
+///
+/// Strictly returns an empty/zeroed snapshot whenever `elevation_enabled == false` or no DEM
+/// data is resident.
+fn build_coastal_relief_snapshot(
+    c_lat: f64,
+    c_lon: f64,
+    span_q: f32,
+    res: usize,
+    cell_size_m: f32,
+    revision: u64,
+    elevation_enabled: bool,
+    any_water: bool,
+    row_lat: &[f64],
+    col_lon: &[f64],
+    edt: &SurfaceEdtOutput,
+    ground: Option<&GroundElevSnapshot>,
+    swell_dir_en: [f32; 2],
+) -> CoastalReliefSnapshot {
+    let mut relief_rgba8 = vec![0u8; res * res * 4];
+    let mut emitters = Vec::new();
+
+    let Some(g) = ground.filter(|g| elevation_enabled && any_water && g.has_elevation_data()) else {
+        return CoastalReliefSnapshot {
+            revision,
+            resolution: res as u32,
+            center_geo: (c_lat, c_lon),
+            half_span_m: span_q,
+            relief_rgba8: Arc::new(relief_rgba8),
+            cliff_emitters: Arc::new(emitters),
+        };
+    };
+
+    let c_cos_lat = c_lat.to_radians().cos().abs().max(0.20);
+    let deg_per_m_lat = (1.0 / wgs84::A).to_degrees();
+    let deg_per_m_lon = (1.0 / (wgs84::A * c_cos_lat)).to_degrees();
+    let swell_len = swell_dir_en[0].hypot(swell_dir_en[1]).max(1e-4);
+    let swell_unit = [swell_dir_en[0] / swell_len, swell_dir_en[1] / swell_len];
+
+    struct Candidate {
+        score: f32,
+        x: usize,
+        y: usize,
+        e_m: f32,
+        n_m: f32,
+        emitter: CliffSplashEmitter,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let interface_max_dist_m = (cell_size_m * 1.85).clamp(16.0, 56.0);
+
+    for y in 0..res {
+        let lat = row_lat[y];
+        let row_off = y * res;
+        let vn_m = ((y as f32 + 0.5) / (res as f32) - 0.5) * 2.0 * span_q;
+        for x in 0..res {
+            let idx = row_off + x;
+            let dist_m = edt.dist_m[idx];
+            if !dist_m.is_finite() || dist_m > 120.0 {
+                continue;
+            }
+            let [de, dn] = edt.toward_land_en[idx];
+            let dir_len = de.hypot(dn);
+            if dir_len < 0.1 {
+                continue;
+            }
+            let ux = (de / dir_len) as f64;
+            let uy = (dn / dir_len) as f64;
+            let lon = col_lon[x];
+
+            // Probe live DEM 15 m, 30 m, and 55 m inland BEYOND the shoreline edge along `toward_land_en`.
+            let shore_d = dist_m.max(0.0) as f64;
+            let sample_at_d = |d_m: f64| -> f32 {
+                let total_d = shore_d + d_m;
+                let p_lat = (lat + uy * total_d * deg_per_m_lat).clamp(-84.9, 84.9);
+                let p_lon = wrap_longitude(lon + ux * total_d * deg_per_m_lon);
+                (g.sample_elevation_m(p_lat, p_lon) as f32).max(0.0)
+            };
+            let h15 = sample_at_d(15.0);
+            let h30 = sample_at_d(30.0);
+            let h55 = sample_at_d(55.0);
+            let max_rise_m = h15.max(h30).max(h55);
+            let tan_slope = (h15 / 15.0).max(h30 / 30.0).max(h55 / 55.0);
+            let slope_deg = tan_slope.atan().to_degrees();
+
+            let cliff_steepness =
+                smoothstep_f32(18.0, 50.0, slope_deg) * smoothstep_f32(6.0, 22.0, max_rise_m);
+            let cliff_height_norm = (max_rise_m / 120.0).clamp(0.0, 1.0);
+            let beach_slope_norm = (slope_deg / 30.0).clamp(0.0, 1.0);
+
+            // Wave exposure: incoming swell dot product into the cliff face (toward_land_en).
+            let dot_swell = swell_unit[0] * (ux as f32) + swell_unit[1] * (uy as f32);
+            let wave_exposure = (dot_swell * 0.45 + 0.55).clamp(0.20, 1.0);
+
+            let o = idx * 4;
+            relief_rgba8[o] = (cliff_steepness * 255.0).round() as u8;
+            relief_rgba8[o + 1] = (cliff_height_norm * 255.0).round() as u8;
+            relief_rgba8[o + 2] = (wave_exposure * 255.0).round() as u8;
+            relief_rgba8[o + 3] = (beach_slope_norm * 255.0).round() as u8;
+
+            // Emit cliff splash candidates strictly at the water-cliff interface (`rise >= 8m`, `slope >= 22 deg`).
+            if edt.water_mask[idx] >= 0.45
+                && dist_m <= interface_max_dist_m
+                && max_rise_m >= 8.0
+                && slope_deg >= 22.0
+            {
+                let ve_m = ((x as f32 + 0.5) / (res as f32) - 0.5) * 2.0 * span_q;
+                let ecef = geodetic_to_ecef(Geodetic::new(lat, lon, 0.0));
+                // Deterministic phase seed from world-quantized lat/lon (never flickers on SDF pan).
+                let qlat = (lat * 10_000.0).round() as i64 as u64;
+                let qlon = (lon * 10_000.0).round() as i64 as u64;
+                let mut h = qlat.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ qlon.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                h ^= h >> 30;
+                h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                let phase_seed = ((h >> 40) as f32) / ((1u32 << 24) as f32);
+                let score = cliff_steepness * 0.55 + cliff_height_norm * 0.30 + wave_exposure * 0.15;
+                candidates.push(Candidate {
+                    score,
+                    x,
+                    y,
+                    e_m: ve_m,
+                    n_m: vn_m,
+                    emitter: CliffSplashEmitter {
+                        lat_deg: lat,
+                        lon_deg: lon,
+                        ecef_pos: [ecef.x, ecef.y, ecef.z],
+                        seaward_en: [-(ux as f32), -(uy as f32)],
+                        steepness: cliff_steepness.max(0.25),
+                        cliff_height_m: max_rise_m.clamp(8.0, 250.0),
+                        wave_exposure,
+                        phase_seed,
+                    },
+                });
+            }
+        }
+    }
+
+    // Deterministic Poisson-disk thinning along the cliff shoreline (cap at 256 emitters).
+    candidates.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.y.cmp(&b.y))
+            .then_with(|| a.x.cmp(&b.x))
+    });
+    let min_spacing_m = (cell_size_m * 2.4).clamp(24.0, 96.0);
+    let min_spacing_sq = min_spacing_m * min_spacing_m;
+    let mut accepted_xy: Vec<(f32, f32)> = Vec::with_capacity(MAX_CLIFF_SPLASH_EMITTERS);
+    for c in candidates {
+        if emitters.len() >= MAX_CLIFF_SPLASH_EMITTERS {
+            break;
+        }
+        let too_close = accepted_xy.iter().any(|&(ae, an)| {
+            let de = c.e_m - ae;
+            let dn = c.n_m - an;
+            de * de + dn * dn < min_spacing_sq
+        });
+        if !too_close {
+            accepted_xy.push((c.e_m, c.n_m));
+            emitters.push(c.emitter);
+        }
+    }
+
+    CoastalReliefSnapshot {
+        revision,
+        resolution: res as u32,
+        center_geo: (c_lat, c_lon),
+        half_span_m: span_q,
+        relief_rgba8: Arc::new(relief_rgba8),
+        cliff_emitters: Arc::new(emitters),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rasterize_coastal_sdf_snapshot(
     c_lat: f64,
     c_lon: f64,
@@ -464,6 +816,9 @@ fn rasterize_coastal_sdf_snapshot(
     tex_id: u64,
     revision: u64,
     projection: TileProjection,
+    elevation_enabled: bool,
+    max_imagery_level: u8,
+    swell_dir_en: [f32; 2],
     ground: Option<&GroundElevSnapshot>,
     imagery: Option<&IndexedTileImagery>,
     built_at: Instant,
@@ -501,10 +856,22 @@ fn rasterize_coastal_sdf_snapshot(
         for x in 0..res {
             let lon = col_lon[x];
             let gx = col_gx[x];
-            let elev = ground
-                .map(|s| s.sample_elevation_at_grid_m(gx, gy))
-                .unwrap_or(0.0);
-            let w = classify_non_land_water_indexed(lat, lon, gx, gy, elev, imagery);
+            let elev = if elevation_enabled {
+                ground
+                    .map(|s| s.sample_elevation_at_grid_m(gx, gy))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let w = classify_non_land_water_filtered(
+                lat,
+                lon,
+                gx,
+                gy,
+                elev,
+                imagery,
+                max_imagery_level,
+            );
             if w > 0.05 {
                 any_water = true;
             }
@@ -554,6 +921,22 @@ fn rasterize_coastal_sdf_snapshot(
         (None, edt)
     };
 
+    let relief = Some(Arc::new(build_coastal_relief_snapshot(
+        c_lat,
+        c_lon,
+        span_q,
+        res,
+        cell_size_m,
+        revision,
+        elevation_enabled,
+        any_water,
+        &row_lat,
+        &col_lon,
+        &edt,
+        ground,
+        swell_dir_en,
+    )));
+
     let field = SurfaceDistanceField::from_edt_output(
         c_lat,
         c_lon,
@@ -572,6 +955,7 @@ fn rasterize_coastal_sdf_snapshot(
         half_span_m: span_q,
         has_water: any_water,
         tex,
+        relief,
         field,
         built_at,
     }
@@ -607,27 +991,32 @@ pub(crate) fn update_coastal_sdf_off_thread(
         return false;
     }
 
-    let focus = Geodetic::new(
-        input.camera.focus.lat_deg.clamp(-84.5, 84.5),
-        wrap_longitude(input.camera.focus.lon_deg),
-        0.0,
-    );
     let dist_to_focus = input.camera.eye_distance_m().max(alt_m);
     let shoaling_range_m = handle.config.shoaling_range_m.clamp(40.0, 2_000.0);
-    let (c_lat, c_lon, span_q) = quantized_coastal_sdf_region(focus, dist_to_focus);
+    let (tier_idx, span_preview) =
+        select_coastal_sdf_span_tier(dist_to_focus * 2.4, worker_state.last_span_tier);
+    let anchor = camera_anchored_coastal_sdf_center(input, span_preview);
+    let (c_lat, c_lon, span_q, resolved_tier) =
+        quantized_coastal_sdf_region_with_tier(anchor, dist_to_focus * 2.4, Some(tier_idx));
+    worker_state.last_span_tier = Some(resolved_tier);
 
+    let cell_size_m_full = (2.0 * span_q) / (COASTAL_SDF_RES as f32);
+    let max_imagery_level = sdf_imagery_level_cap(c_lat, cell_size_m_full);
+    let elev_enabled = input.elevation_enabled;
     let bbox_sig = compute_coastal_sdf_bbox_sig(
         c_lat,
         c_lon,
         span_q,
         shoaling_range_m,
         input.tile_projection,
+        elev_enabled,
+        max_imagery_level,
         ground,
         imagery.map(|a| a.as_ref()),
     );
 
     let now = Instant::now();
-    let pose_sig = camera_pose_sig_for_sdf(focus, dist_to_focus);
+    let pose_sig = camera_pose_sig_for_sdf(anchor, dist_to_focus);
     if pose_sig != worker_state.last_pose_sig {
         if worker_state
             .last_move_at
@@ -665,25 +1054,31 @@ pub(crate) fn update_coastal_sdf_off_thread(
         // Cold start / sync_now(): always build full 128x128 immediately on worker thread.
         None => COASTAL_SDF_RES,
         Some(ref p) if continuous_motion => {
-            let dist_from_cached = geo_distance_approx_m(p.center_geo, (focus.lat_deg, focus.lon_deg));
-            let still_covered =
-                (p.half_span_m - span_q).abs() < 1.0 && dist_from_cached < (p.half_span_m as f64) * 0.72;
+            let dist_from_cached =
+                geo_distance_approx_m(p.center_geo, (anchor.lat_deg, anchor.lon_deg));
+            let still_covered = (p.half_span_m - span_q).abs() < 1.0
+                && dist_from_cached < (p.half_span_m as f64) * 0.72;
             if still_covered && now.saturating_duration_since(p.built_at) < COASTAL_SDF_MOTION_COOLDOWN {
-                // Throttled while actively moving and current cached SDF still covers focus.
+                // Throttled while actively moving and current cached 256x256 SDF still covers anchor.
                 handle.store.set_refinement_pending(true);
                 return false;
             }
-            if p.bbox_sig == bbox_sig && p.resolution == COASTAL_SDF_DRAFT_RES {
-                // Already built a fresh 64x64 draft for this exact cell during motion; wait for settle.
+            if still_covered && p.resolution == COASTAL_SDF_RES {
+                // Zero 256 -> draft downgrades while the camera remains covered.
+                COASTAL_SDF_RES
+            } else if p.bbox_sig == bbox_sig && p.resolution == COASTAL_SDF_DRAFT_RES {
                 handle.store.set_refinement_pending(true);
                 return false;
+            } else {
+                COASTAL_SDF_DRAFT_RES
             }
-            COASTAL_SDF_DRAFT_RES
         }
         Some(_) => COASTAL_SDF_RES,
     };
 
     let revision = handle.store.next_revision();
+    let swell_rad = handle.config.wind_angle_deg.to_radians();
+    let swell_dir_en = [swell_rad.sin(), swell_rad.cos()];
     let mut snap_val = rasterize_coastal_sdf_snapshot(
         c_lat,
         c_lon,
@@ -694,6 +1089,9 @@ pub(crate) fn update_coastal_sdf_off_thread(
         handle.tex_id,
         revision,
         input.tile_projection,
+        elev_enabled,
+        max_imagery_level,
+        swell_dir_en,
         ground,
         imagery.map(|a| a.as_ref()),
         now,
@@ -1023,8 +1421,10 @@ impl EarthPlugin for OceanWavesPlugin {
                         sdf_center_en_m = [rel_e as f32, rel_c.dot(frame.north) as f32];
                         sdf_half_span_m = snap.half_span_m;
                         coastal_sdf = snap.tex.clone();
-                    } else if dist_m <= (snap.half_span_m as f64) * 0.85 {
-                        // Worker SDF already verified zero water across this bounding box.
+                    } else if dist_m <= (snap.half_span_m as f64) * 0.85
+                        && sample_land_mask_at(focus.lat_deg, focus.lon_deg) >= 0.92
+                    {
+                        // Worker SDF + global landmass mask verified genuinely inland dry terrain.
                         return None;
                     }
                 }
@@ -1381,5 +1781,134 @@ mod tests {
         let refined = handle.store.snapshot().unwrap();
         assert_eq!(refined.resolution, COASTAL_SDF_RES);
         assert!(!handle.store.refinement_pending());
+    }
+
+    #[test]
+    fn coastal_sdf_zoom_hysteresis_eliminates_tier_oscillation() {
+        // Start in Tier 0 (1024 m); crossing nominal 1600 m midpoint up to 1750 m must stay in Tier 0.
+        let (t0, s0) = select_coastal_sdf_span_tier(1_200.0, None);
+        assert_eq!((t0, s0), (0, 1_024.0));
+        let (t_hold_up, _) = select_coastal_sdf_span_tier(1_750.0, Some(t0));
+        assert_eq!(t_hold_up, 0, "1.28x hysteresis band must hold Tier 0");
+
+        // Crossing above 1600 * 1.132 = 1811 m promotes cleanly to Tier 1 (2560 m).
+        let (t1, s1) = select_coastal_sdf_span_tier(1_900.0, Some(t0));
+        assert_eq!((t1, s1), (1, 2_560.0));
+
+        // Zooming back to 1500 m (below nominal 1600 m, above 1600 / 1.132 = 1413 m) holds Tier 1.
+        let (t_hold_dn, _) = select_coastal_sdf_span_tier(1_500.0, Some(t1));
+        assert_eq!(t_hold_dn, 1, "1.28x hysteresis band must hold Tier 1");
+
+        // Zooming below 1400 m cleanly demotes back to Tier 0.
+        let (t0_back, _) = select_coastal_sdf_span_tier(1_380.0, Some(t1));
+        assert_eq!(t0_back, 0);
+    }
+
+    #[test]
+    fn coastal_cliff_detector_requires_heightmap_and_detects_steep_sea_cliffs() {
+        // Synthetic ocean-to-cliff heightmap: west half = sea (0 m), east half = 65 m cliff!
+        // Place camera over open Pacific / Marin Headlands area (lat=37.82, lon=-122.52).
+        let lat = 37.82;
+        let lon = -122.52;
+        let mut input_on = coastal_input(lat, lon, 900.0);
+        input_on.elevation_enabled = true;
+        let mut input_off = input_on.clone();
+        input_off.elevation_enabled = false;
+
+        // Build a synthetic tile at z=12 covering (lat, lon) with steep east cliff + west water.
+        let gx = tile_grid_x(lon);
+        let gy = tile_grid_y(TileProjection::WebMercator, lat);
+        let z = 12u8;
+        let n = 1u32 << z;
+        let tx = (gx * n as f64).floor() as u32;
+        let ty = (gy * n as f64).floor() as u32;
+        let key = TileKey::new(z, tx, ty);
+
+        // Build a 256x256 tile (matching Terrarium DEM): left half water (blue), right half tan rock + 75 m cliff.
+        let w = 256usize;
+        let mut rgba = vec![0u8; w * w * 4];
+        let mut heights = vec![0.0f32; w * w];
+        for r in 0..w {
+            for c in 0..w {
+                let idx = r * w + c;
+                if c < w / 2 {
+                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[18, 52, 96, 255]);
+                    heights[idx] = -5.0;
+                } else {
+                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[135, 118, 92, 255]);
+                    heights[idx] = 75.0;
+                }
+            }
+        }
+        let tile_tex = Arc::new(RetainedTileTexture {
+            id: 9001,
+            revision: 1,
+            width: w as u32,
+            height: w as u32,
+            rgba8: Arc::new(rgba),
+        });
+        let img = Arc::new(IndexedTileImagery::from_tiles(
+            TileProjection::WebMercator,
+            vec![(key, tile_tex)],
+        ));
+        let elev = Arc::new(TileElevation {
+            width: w as u32,
+            height: w as u32,
+            heights_m: heights,
+        });
+        let ground = GroundElevSnapshot::from_patches(
+            TileProjection::WebMercator,
+            vec![(key, 4242, elev)],
+        );
+
+        let b = tile_bounds_mercator(key);
+        let mid_lat = (b.lat0 + b.lat1) * 0.5;
+        let mid_lon = (b.lon0 + b.lon1) * 0.5;
+        input_on.camera.focus = Geodetic::new(mid_lat, mid_lon, 0.0);
+        input_off.camera.focus = input_on.camera.focus;
+
+        let plugin = OceanWavesPlugin::new();
+        let handle = plugin.worker_sdf_handle(&input_on);
+        let mut state = CoastalSdfWorkerState::default();
+
+        // 1. With heightmap OFF -> strictly zero cliff emitters & zero relief.
+        assert!(update_coastal_sdf_off_thread(
+            &handle,
+            &mut state,
+            &input_off,
+            input_off.low_level_state(),
+            1.0,
+            Some(&ground),
+            Some(&img),
+        ));
+        let snap_off = handle.store.snapshot().unwrap();
+        let relief_off = snap_off.relief.as_ref().unwrap();
+        assert!(
+            relief_off.cliff_emitters.is_empty(),
+            "heightmap OFF must yield zero cliff splash emitters"
+        );
+        assert!(relief_off.relief_rgba8.iter().all(|&b| b == 0));
+
+        // 2. With heightmap ON -> detects Poisson-spaced cliff emitters along the sea-cliff interface!
+        assert!(update_coastal_sdf_off_thread(
+            &handle,
+            &mut state,
+            &input_on,
+            input_on.low_level_state(),
+            1.0,
+            Some(&ground),
+            Some(&img),
+        ));
+        let snap_on = handle.store.snapshot().unwrap();
+        let relief_on = snap_on.relief.as_ref().unwrap();
+        assert!(
+            !relief_on.cliff_emitters.is_empty(),
+            "expected cliff emitters along 75 m vertical sea cliff"
+        );
+        assert!(relief_on.cliff_emitters.len() <= MAX_CLIFF_SPLASH_EMITTERS);
+        assert!(
+            relief_on.cliff_emitters.iter().all(|e| e.cliff_height_m >= 8.0 && e.steepness > 0.2),
+            "all cliff emitters must satisfy height/steepness thresholds"
+        );
     }
 }

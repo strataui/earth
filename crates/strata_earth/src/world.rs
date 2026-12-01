@@ -30,8 +30,8 @@ pub struct EarthObjectId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EarthMeshId(pub u64);
 
-/// Vertical origin convention for built-in procedural 3D primitives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+/// Vertical origin convention for built-in primitives and glTF/GLB assets.
+#[derive(Debug, Clone, Copy, Default)]
 pub enum ObjectAnchor {
     /// Local origin `(0, 0, 0)` is at the geometric center of the primitive.
     #[default]
@@ -39,6 +39,39 @@ pub enum ObjectAnchor {
     /// Local origin `(0, 0, 0)` sits at the bottom base of the primitive (`z >= 0`),
     /// so `GeoPosition::terrain(lat, lon, 0.0)` rests flush on the surface.
     Base,
+    /// Shifts geometry by `-(min_z + waterline_y_norm) * scale` so local `z = 0.0` aligns
+    /// with the painted waterline while keels, propellers, and bulbous bows sit below `z = 0.0`.
+    Waterline(f32),
+}
+
+impl ObjectAnchor {
+    #[inline]
+    fn canonical_bits(self) -> (u8, u32) {
+        match self {
+            Self::Center => (0, 0),
+            Self::Base => (1, 0),
+            Self::Waterline(w) => {
+                let norm = if !w.is_finite() || w == 0.0 { 0.0 } else { w };
+                (2, norm.to_bits())
+            }
+        }
+    }
+}
+
+impl PartialEq for ObjectAnchor {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.canonical_bits() == other.canonical_bits()
+    }
+}
+
+impl Eq for ObjectAnchor {}
+
+impl std::hash::Hash for ObjectAnchor {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.canonical_bits().hash(state);
+    }
 }
 
 /// Intrinsic local tangent-frame orientation in degrees (`+Y` North, `+X` East, `+Z` Up).
@@ -105,6 +138,73 @@ impl GeoOrientation {
 
         (right_pr, fwd_p, up_pr)
     }
+
+    /// Converts this Euler local-ENU orientation into an equivalent unit quaternion `[x, y, z, w]`
+    /// in the local tangent frame (`+X` East, `+Y` North, `+Z` Up).
+    #[inline]
+    pub fn to_quat(&self) -> [f32; 4] {
+        let (sh, ch) = (-self.heading_deg.to_radians() * 0.5).sin_cos();
+        let (sp, cp) = (self.pitch_deg.to_radians() * 0.5).sin_cos();
+        let (sr, cr) = (self.roll_deg.to_radians() * 0.5).sin_cos();
+
+        // q_heading = (0, 0, sh, ch)
+        // q_pitch   = (sp, 0, 0, cp)
+        // q_roll    = (0, sr, 0, cr)
+        // q_hp = q_heading * q_pitch
+        let hp_x = ch * sp;
+        let hp_y = sh * sp;
+        let hp_z = sh * cp;
+        let hp_w = ch * cp;
+
+        // q = q_hp * q_roll
+        let x = hp_x * cr - hp_z * sr;
+        let y = hp_y * cr + hp_w * sr;
+        let z = hp_z * cr + hp_x * sr;
+        let w = hp_w * cr - hp_y * sr;
+        normalize_local_quat([x as f32, y as f32, z as f32, w as f32])
+    }
+}
+
+/// Normalizes a local-ENU quaternion `[x, y, z, w]`, falling back to identity `[0, 0, 0, 1]`
+/// for zero or non-finite inputs.
+#[inline]
+pub fn normalize_local_quat(q: [f32; 4]) -> [f32; 4] {
+    let x = q[0] as f64;
+    let y = q[1] as f64;
+    let z = q[2] as f64;
+    let w = q[3] as f64;
+    let len_sq = x * x + y * y + z * z + w * w;
+    if !len_sq.is_finite() || len_sq < 1e-18 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    [(x * inv) as f32, (y * inv) as f32, (z * inv) as f32, (w * inv) as f32]
+}
+
+/// Converts a local-ENU quaternion `[x, y, z, w]` directly into right-handed orthonormal local
+/// ENU rotation columns `(right_x, fwd_y, up_z)` without any Euler conversion or gimbal lock.
+#[inline]
+pub fn quat_to_local_basis_enu(q: [f32; 4]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let nq = normalize_local_quat(q);
+    let x = nq[0] as f64;
+    let y = nq[1] as f64;
+    let z = nq[2] as f64;
+    let w = nq[3] as f64;
+
+    let xx = x * x;
+    let yy = y * y;
+    let zz = z * z;
+    let xy = x * y;
+    let xz = x * z;
+    let yz = y * z;
+    let wx = w * x;
+    let wy = w * y;
+    let wz = w * z;
+
+    let right_x = [1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy)];
+    let fwd_y = [2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx)];
+    let up_z = [2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy)];
+    (right_x, fwd_y, up_z)
 }
 
 /// Canonical local-space vertex (`+X` East, `+Y` North, `+Z` Up, in metres).
@@ -463,10 +563,16 @@ enum ObjectMeshBinding {
 pub struct EarthObject {
     pub position: GeoPosition,
     pub orientation: GeoOrientation,
+    /// Optional singularity-free local-ENU unit quaternion `[x, y, z, w]`.
+    /// When `Some`, supersedes Euler [`Self::orientation`] directly in local ENU frame
+    /// without gimbal lock at `±90°` pitch.
+    pub orientation_quat: Option<[f32; 4]>,
     pub scale: [f64; 3],
     pub material: EarthMaterial,
     pub visible: bool,
     pub pickable: bool,
+    /// When `true` (default), casts directional shadows into the shadow map pass.
+    pub cast_shadows: bool,
     /// Minimum apparent screen diameter in pixels (`0.0` = strictly physical scale only).
     /// When `> 0.0`, keeps small physical objects legible from orbital distances while rendering
     /// at exact `1:1` physical metre scale when zoomed in close.
@@ -481,10 +587,12 @@ impl EarthObject {
         Self {
             position,
             orientation: GeoOrientation::default(),
+            orientation_quat: None,
             scale: [1.0, 1.0, 1.0],
             material: EarthMaterial::default(),
             visible: true,
             pickable: true,
+            cast_shadows: true,
             min_pixel_size: 0.0,
             label: None,
             mesh_binding: ObjectMeshBinding::Inline(geometry),
@@ -496,10 +604,12 @@ impl EarthObject {
         Self {
             position,
             orientation: GeoOrientation::default(),
+            orientation_quat: None,
             scale: [1.0, 1.0, 1.0],
             material: EarthMaterial::default(),
             visible: true,
             pickable: true,
+            cast_shadows: true,
             min_pixel_size: 0.0,
             label: None,
             mesh_binding: ObjectMeshBinding::Shared(mesh_id),
@@ -509,12 +619,22 @@ impl EarthObject {
     #[inline]
     pub fn with_orientation(mut self, orientation: GeoOrientation) -> Self {
         self.orientation = orientation;
+        self.orientation_quat = None;
+        self
+    }
+
+    /// Sets a singularity-free local-ENU orientation quaternion `[x, y, z, w]`
+    /// (`+X` East, `+Y` North, `+Z` Up). Non-unit quaternions are normalized automatically.
+    #[inline]
+    pub fn with_orientation_quat(mut self, quat: [f32; 4]) -> Self {
+        self.orientation_quat = Some(normalize_local_quat(quat));
         self
     }
 
     #[inline]
     pub fn with_heading_deg(mut self, heading_deg: f64) -> Self {
         self.orientation.heading_deg = heading_deg;
+        self.orientation_quat = None;
         self
     }
 
@@ -551,6 +671,12 @@ impl EarthObject {
     #[inline]
     pub fn with_pickable(mut self, pickable: bool) -> Self {
         self.pickable = pickable;
+        self
+    }
+
+    #[inline]
+    pub fn with_cast_shadows(mut self, cast_shadows: bool) -> Self {
+        self.cast_shadows = cast_shadows;
         self
     }
 
@@ -812,6 +938,14 @@ impl EarthWorld {
         self.meshes.contains_key(&mesh_id)
     }
 
+    /// Returns the compiled local-space `(min, max)` AABB for `mesh_id`, if resident.
+    #[inline]
+    pub fn mesh_local_bounds(&self, mesh_id: EarthMeshId) -> Option<([f32; 3], [f32; 3])> {
+        self.meshes
+            .get(&mesh_id)
+            .map(|m| (m.local_aabb_min, m.local_aabb_max))
+    }
+
     /// Pins a resident [`EarthMeshId`] so removing its last active object does not evict it.
     pub fn pin_mesh(&mut self, mesh_id: EarthMeshId) -> bool {
         if self.meshes.contains_key(&mesh_id) {
@@ -883,6 +1017,51 @@ impl EarthWorld {
         self.meshes_revision = self.meshes_revision.wrapping_add(1);
         self.cached_asset_list = None;
         Ok((id, mat))
+    }
+
+    /// Parses, registers, and pins every distinct material submesh of a glTF 2.0 `.glb` asset
+    /// using a shared bounding-box vertical anchor shift so multi-material parts stay aligned.
+    pub fn register_glb_submeshes_with_materials(
+        &mut self,
+        bytes: &[u8],
+        unit_scale_m: f64,
+        anchor: ObjectAnchor,
+    ) -> Result<Vec<(EarthMeshId, EarthMaterial)>, String> {
+        let submeshes = crate::gltf::parse_glb_submeshes(bytes)?;
+        let scale = unit_scale_m.max(1e-4) as f32;
+        let min_z = submeshes
+            .iter()
+            .flat_map(|m| m.positions.iter().map(|p| p[2]))
+            .fold(f32::INFINITY, f32::min);
+        let z_shift = match anchor {
+            ObjectAnchor::Center => 0.0,
+            ObjectAnchor::Base => {
+                if min_z.is_finite() {
+                    -min_z * scale
+                } else {
+                    0.0
+                }
+            }
+            ObjectAnchor::Waterline(waterline_y_norm) => {
+                if min_z.is_finite() {
+                    -(min_z + waterline_y_norm) * scale
+                } else {
+                    0.0
+                }
+            }
+        };
+        let mut out = Vec::with_capacity(submeshes.len());
+        for parsed in submeshes {
+            let mat = extract_glb_material(&parsed);
+            let id = alloc_global_mesh_id();
+            let entry = build_glb_mesh_entry_with_z_shift(id.0, 1, parsed, scale, z_shift);
+            self.meshes.insert(id, entry);
+            self.pinned_meshes.insert(id);
+            out.push((id, mat));
+        }
+        self.meshes_revision = self.meshes_revision.wrapping_add(1);
+        self.cached_asset_list = None;
+        Ok(out)
     }
 
     /// Parses and spawns a glTF 2.0 `.glb` object at `position`, returning an error if parsing fails.
@@ -987,6 +1166,7 @@ impl EarthWorld {
     pub fn set_orientation(&mut self, id: EarthObjectId, orientation: GeoOrientation) -> bool {
         if let Some(s) = self.objects.get_mut(&id) {
             s.object.orientation = orientation;
+            s.object.orientation_quat = None;
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -994,7 +1174,19 @@ impl EarthWorld {
         }
     }
 
-    /// Updates both position and orientation of `id` in a single lookup.
+    /// Sets a singularity-free local-ENU orientation quaternion `[x, y, z, w]` (`+X` East,
+    /// `+Y` North, `+Z` Up) on `id`, avoiding gimbal lock at `±90°` pitch.
+    pub fn set_orientation_quat(&mut self, id: EarthObjectId, quat: [f32; 4]) -> bool {
+        if let Some(s) = self.objects.get_mut(&id) {
+            s.object.orientation_quat = Some(normalize_local_quat(quat));
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates both position and Euler orientation of `id` in a single lookup.
     pub fn set_pose(
         &mut self,
         id: EarthObjectId,
@@ -1004,6 +1196,25 @@ impl EarthWorld {
         if let Some(s) = self.objects.get_mut(&id) {
             s.object.position = position;
             s.object.orientation = orientation;
+            s.object.orientation_quat = None;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates both position and singularity-free local-ENU quaternion `[x, y, z, w]` of `id`
+    /// in a single lookup.
+    pub fn set_pose_quat(
+        &mut self,
+        id: EarthObjectId,
+        position: GeoPosition,
+        quat: [f32; 4],
+    ) -> bool {
+        if let Some(s) = self.objects.get_mut(&id) {
+            s.object.position = position;
+            s.object.orientation_quat = Some(normalize_local_quat(quat));
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -1397,6 +1608,7 @@ impl EarthWorld {
                 unlit: mat.unlit,
                 accent_mix,
                 albedo_texture: mat.albedo_texture.clone(),
+                cast_shadows: stored.object.cast_shadows,
                 ..Default::default()
             });
         }
@@ -1609,7 +1821,10 @@ fn compute_object_transform(
     let sy = obj.scale[1] * pixel_boost;
     let sz = obj.scale[2] * pixel_boost * (1.0 - 0.72 * map_2d);
 
-    let (rx, fy, uz) = obj.orientation.local_basis_enu();
+    let (rx, fy, uz) = match obj.orientation_quat {
+        Some(q) => quat_to_local_basis_enu(q),
+        None => obj.orientation.local_basis_enu(),
+    };
     let enu_to_world = |local_enu: [f64; 3], s: f64| -> [f64; 3] {
         let v = frame
             .east
@@ -1749,7 +1964,24 @@ fn build_glb_mesh_entry(
                 0.0
             }
         }
+        ObjectAnchor::Waterline(waterline_y_norm) => {
+            if min_z.is_finite() {
+                -(min_z + waterline_y_norm) * scale
+            } else {
+                0.0
+            }
+        }
     };
+    build_glb_mesh_entry_with_z_shift(id, revision, parsed, scale, z_shift)
+}
+
+fn build_glb_mesh_entry_with_z_shift(
+    id: u64,
+    revision: u64,
+    parsed: crate::gltf::WeatherMesh,
+    scale: f32,
+    z_shift: f32,
+) -> CompiledMeshEntry {
     let verts: Vec<RteTileVertex> = parsed
         .positions
         .iter()
@@ -1785,6 +2017,7 @@ fn build_mesh_entry(id: u64, revision: u64, geometry: &EarthGeometry) -> Compile
             let (z0, z1) = match anchor {
                 ObjectAnchor::Center => (-h * 0.5, h * 0.5),
                 ObjectAnchor::Base => (0.0, h),
+                ObjectAnchor::Waterline(w) => (-w, h - w),
             };
             let mut verts = Vec::with_capacity(24);
             let mut inds = Vec::with_capacity(36);
@@ -1840,6 +2073,7 @@ fn build_mesh_entry(id: u64, revision: u64, geometry: &EarthGeometry) -> Compile
             let z_off = match anchor {
                 ObjectAnchor::Center => 0.0,
                 ObjectAnchor::Base => r,
+                ObjectAnchor::Waterline(w) => r - w,
             };
             let mut verts = Vec::with_capacity(((seg + 1) * (rng + 1)) as usize);
             let mut inds = Vec::with_capacity((seg * rng * 6) as usize);
@@ -1916,6 +2150,7 @@ fn build_mesh_entry(id: u64, revision: u64, geometry: &EarthGeometry) -> Compile
             let z_shift = match anchor {
                 ObjectAnchor::Center => 0.0,
                 ObjectAnchor::Base => half_l + r,
+                ObjectAnchor::Waterline(w) => half_l + r - w,
             };
             let mut verts = Vec::with_capacity(((seg + 1) * (total_rings + 1)) as usize);
             let mut inds = Vec::with_capacity((seg * total_rings * 6) as usize);
@@ -2015,6 +2250,7 @@ fn build_frustum_mesh(
     let (z0, z1) = match anchor {
         ObjectAnchor::Center => (-height * 0.5, height * 0.5),
         ObjectAnchor::Base => (0.0, height),
+        ObjectAnchor::Waterline(w) => (-w, height - w),
     };
     let mut verts = Vec::new();
     let mut inds = Vec::new();
@@ -2373,4 +2609,140 @@ fn build_polyline_world_mesh(
 
     finalize_mesh_entry(id, revision, verts, inds, 0.0)
 }
+
+#[cfg(test)]
+mod quat_orientation_tests {
+    use super::*;
+
+    fn vec_approx_eq(a: [f64; 3], b: [f64; 3], eps: f64) -> bool {
+        (a[0] - b[0]).abs() < eps && (a[1] - b[1]).abs() < eps && (a[2] - b[2]).abs() < eps
+    }
+
+    fn det3(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> f64 {
+        c0[0] * (c1[1] * c2[2] - c1[2] * c2[1])
+            - c1[0] * (c0[1] * c2[2] - c0[2] * c2[1])
+            + c2[0] * (c0[1] * c1[2] - c0[2] * c1[1])
+    }
+
+    #[test]
+    fn euler_to_quat_matches_local_basis_enu_across_angles() {
+        let cases = [
+            GeoOrientation::new(0.0, 0.0, 0.0),
+            GeoOrientation::new(90.0, 0.0, 0.0),
+            GeoOrientation::new(135.0, 25.0, -40.0),
+            GeoOrientation::new(-45.0, -60.0, 120.0),
+            GeoOrientation::new(270.0, 89.0, 15.0),
+        ];
+        for euler in cases {
+            let (er, ef, eu) = euler.local_basis_enu();
+            let q = euler.to_quat();
+            let (qr, qf, qu) = quat_to_local_basis_enu(q);
+            assert!(
+                vec_approx_eq(er, qr, 1e-5)
+                    && vec_approx_eq(ef, qf, 1e-5)
+                    && vec_approx_eq(eu, qu, 1e-5),
+                "Quaternion basis mismatch for {euler:?}: euler=({er:?},{ef:?},{eu:?}) quat=({qr:?},{qf:?},{qu:?})"
+            );
+            assert!((det3(qr, qf, qu) - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn set_orientation_quat_rotates_smoothly_through_vertical_pitch_without_gimbal_lock() {
+        let mut world = EarthWorld::new();
+        let pos = GeoPosition::new(37.7749, -122.4194, 500.0, AltitudeMode::SeaLevel);
+        let id = world.spawn(EarthObject::new(
+            pos,
+            EarthGeometry::Box {
+                width_m: 10.0,
+                depth_m: 10.0,
+                height_m: 10.0,
+                anchor: ObjectAnchor::Center,
+            },
+        ));
+
+        let morph = SurfaceMorphParams::default();
+        let mut prev_fwd: Option<[f64; 3]> = None;
+        for deg in [80.0_f32, 85.0, 90.0, 95.0, 100.0] {
+            let half = (deg.to_radians()) * 0.5;
+            // Pure pitch around local +X (East): passes smoothly straight over zenith (+90°)!
+            let q = [half.sin(), 0.0, 0.0, half.cos()];
+            assert!(world.set_orientation_quat(id, q));
+            let resolved = world
+                .resolve_object_transform(
+                    id,
+                    DVec3::ZERO,
+                    600.0,
+                    60.0,
+                    false,
+                    morph,
+                    &|_, _| 0.0,
+                )
+                .expect("object transform must resolve");
+            let cols = resolved.model_cols;
+            assert!((det3(cols[0], cols[1], cols[2]) - 1.0).abs() < 1e-4);
+            if let Some(pf) = prev_fwd {
+                let dot = pf[0] * cols[1][0] + pf[1] * cols[1][1] + pf[2] * cols[1][2];
+                // 5-degree step => cos(5°) ~ 0.9962 (no sudden 180° flip!)
+                assert!(
+                    dot > 0.99,
+                    "Pitch step to {deg}° must be smooth without gimbal flip (dot={dot})"
+                );
+            }
+            prev_fwd = Some(cols[1]);
+        }
+    }
+
+    #[test]
+    fn non_unit_and_degenerate_quaternions_normalize_safely_and_pose_switches_cleanly() {
+        let mut world = EarthWorld::new();
+        let pos0 = GeoPosition::new(10.0, 20.0, 100.0, AltitudeMode::SeaLevel);
+        let pos1 = GeoPosition::new(11.0, 21.0, 250.0, AltitudeMode::SeaLevel);
+        let q_unnorm = [0.0, 0.0, -2.0, 2.0]; // unnormalized -90° around +Z (90° East heading)
+        let id = world.spawn(
+            EarthObject::new(
+                pos0,
+                EarthGeometry::Sphere {
+                    radius_m: 5.0,
+                    segments: 8,
+                    rings: 6,
+                    anchor: ObjectAnchor::Center,
+                },
+            )
+            .with_orientation_quat(q_unnorm),
+        );
+
+        let obj = world.get(id).unwrap();
+        let stored_q = obj.orientation_quat.expect("orientation_quat must be stored");
+        let len = (stored_q[0] * stored_q[0]
+            + stored_q[1] * stored_q[1]
+            + stored_q[2] * stored_q[2]
+            + stored_q[3] * stored_q[3])
+            .sqrt();
+        assert!((len - 1.0).abs() < 1e-5);
+
+        // Degenerate zero quaternion falls back cleanly to identity [0, 0, 0, 1]
+        assert_eq!(
+            normalize_local_quat([0.0, 0.0, 0.0, 0.0]),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            normalize_local_quat([f32::NAN, 0.0, 0.0, 1.0]),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+
+        // set_pose_quat updates position + quaternion atomically
+        assert!(world.set_pose_quat(id, pos1, [0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(world.get(id).unwrap().position, pos1);
+        assert_eq!(
+            world.get(id).unwrap().orientation_quat,
+            Some([0.0, 0.0, 0.0, 1.0])
+        );
+
+        // Switching back to Euler set_orientation clears orientation_quat
+        assert!(world.set_orientation(id, GeoOrientation::heading(45.0)));
+        assert_eq!(world.get(id).unwrap().orientation_quat, None);
+    }
+}
+
 

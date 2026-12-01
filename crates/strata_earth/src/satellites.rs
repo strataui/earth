@@ -743,7 +743,9 @@ impl SatelliteCatalogStore {
         std::thread::Builder::new()
             .name("strata-earth-celestrak".to_string())
             .spawn(move || {
+                #[allow(unused_mut)]
                 let mut combined = Vec::new();
+                #[allow(unused_variables)]
                 for (url, mark_station, cache_name) in [
                     (
                         DEFAULT_CELESTRAK_STATIONS_URL,
@@ -756,6 +758,7 @@ impl SatelliteCatalogStore {
                         "celestrak_gp_visual.json",
                     ),
                 ] {
+                    #[cfg(feature = "network")]
                     if let Ok(resp) = ureq::get(url)
                         .timeout(std::time::Duration::from_secs(10))
                         .set("User-Agent", "strata-earth/0.1")
@@ -774,6 +777,10 @@ impl SatelliteCatalogStore {
                                 combined.extend(parsed);
                             }
                         }
+                    }
+                    #[cfg(not(feature = "network"))]
+                    {
+                        let _ = (url, mark_station, cache_name, &cache_dir);
                     }
                 }
                 if !combined.is_empty() {

@@ -733,11 +733,19 @@ fn unloaded_single_tile_adapts_watertight_to_surrounding_heightmaps_until_loaded
             heights_m: vec![3_950.0; 81],
         },
     );
-    let (_frame_loaded, _) = builder.build_frame(&input, &mut src, 2, false);
+    // Real DEM starts a smooth 250 ms morph-in on Frame 2, then settles to exact 3,950 m.
+    let (_frame_morphing, _) = builder.build_frame(&input, &mut src, 2, false);
+    assert!(
+        builder.has_active_elev_morphs(),
+        "real DEM upgrade from synthesized tile must start smooth 250 ms morph-in"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(265));
+    let (_frame_loaded, _) = builder.build_frame(&input, &mut src, 3, false);
+    assert!(!builder.has_active_elev_morphs());
     let sampled_loaded = builder.sample_ground_elevation_m(focus_lat, focus_lon);
     assert!(
         (sampled_loaded - 3_950.0).abs() < 1.0,
-        "after real DEM loads, tile must upgrade to exact 3,950 m height, got {sampled_loaded} m"
+        "after 250 ms DEM morph settles, tile must reach exact 3,950 m height, got {sampled_loaded} m"
     );
 }
 

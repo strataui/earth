@@ -45,7 +45,8 @@ impl EarthPluginHooks {
     pub const TICK: Self = Self(1 << 5);
     pub const PARTICLES: Self = Self(1 << 6);
     pub const OCEAN: Self = Self(1 << 7);
-    pub const ALL: Self = Self((1 << 8) - 1);
+    pub const WORLD_SYNC: Self = Self(1 << 8);
+    pub const ALL: Self = Self((1 << 9) - 1);
 
     #[inline]
     pub const fn empty() -> Self {
@@ -187,6 +188,41 @@ impl LoadedTileImagerySnapshot {
 }
 
 #[inline]
+fn sample_tex_rgba_box4(tex: &RetainedTileTexture, u: f32, v: f32) -> Option<[u8; 4]> {
+    if tex.width == 0 || tex.height == 0 {
+        return None;
+    }
+    let du = 0.5 / (tex.width as f32).max(1.0);
+    let dv = 0.5 / (tex.height as f32).max(1.0);
+    let taps = [
+        ((u - du).clamp(0.0, 1.0), (v - dv).clamp(0.0, 1.0)),
+        ((u + du).clamp(0.0, 1.0), (v - dv).clamp(0.0, 1.0)),
+        ((u - du).clamp(0.0, 1.0), (v + dv).clamp(0.0, 1.0)),
+        ((u + du).clamp(0.0, 1.0), (v + dv).clamp(0.0, 1.0)),
+    ];
+    let mut sum = [0u32; 4];
+    let mut cnt = 0u32;
+    for (tu, tv) in taps {
+        if let Some(c) = sample_tex_rgba(tex, tu, tv) {
+            sum[0] += c[0] as u32;
+            sum[1] += c[1] as u32;
+            sum[2] += c[2] as u32;
+            sum[3] += c[3] as u32;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return None;
+    }
+    Some([
+        ((sum[0] + cnt / 2) / cnt) as u8,
+        ((sum[1] + cnt / 2) / cnt) as u8,
+        ((sum[2] + cnt / 2) / cnt) as u8,
+        ((sum[3] + cnt / 2) / cnt) as u8,
+    ])
+}
+
+#[inline]
 fn sample_tex_rgba(tex: &RetainedTileTexture, u: f32, v: f32) -> Option<[u8; 4]> {
     if tex.width == 0 || tex.height == 0 {
         return None;
@@ -292,6 +328,80 @@ impl IndexedTileImagery {
                         return Some(rgba);
                     }
                 }
+            }
+        }
+        None
+    }
+
+    /// Deterministic 4-tap 2x2 box-filtered RGBA8 lookup capped at `max_level` (derived from
+    /// SDF `cell_size_m`) so fine streamed imagery never aliases into shoreline speckles.
+    /// Falls back to the coarsest resident level above `max_level` if no tile `<= max_level` covers `(gx, gy)`.
+    #[inline]
+    pub(crate) fn sample_rgba_filtered_at_level(
+        &self,
+        gx: f64,
+        gy: f64,
+        max_level: u8,
+    ) -> Option<[u8; 4]> {
+        let cap = max_level.min(31);
+        let cap_mask = if cap >= 31 {
+            u32::MAX
+        } else {
+            (1u32 << (cap + 1)) - 1
+        };
+
+        let sample_level = |level: u8| -> Option<[u8; 4]> {
+            let per_axis_u32 = 1u32 << level;
+            let per_axis = per_axis_u32 as f64;
+            let fx = gx * per_axis;
+            let fy = gy * per_axis;
+            let tx = (fx.floor() as u32).min(per_axis_u32 - 1);
+            let ty = (fy.floor() as u32).min(per_axis_u32 - 1);
+            if let Some(&idx) = self.index.get(&TileKey::new(level, tx, ty)) {
+                let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                if let Some(rgba) = sample_tex_rgba_box4(&self.tiles[idx].1, u, v) {
+                    return Some(rgba);
+                }
+            }
+            let on_x_edge = tx > 0 && (fx - tx as f64) == 0.0;
+            let on_y_edge = ty > 0 && (fy - ty as f64) == 0.0;
+            if on_x_edge {
+                if let Some(&idx) = self.index.get(&TileKey::new(level, tx - 1, ty)) {
+                    let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                    if let Some(rgba) = sample_tex_rgba_box4(&self.tiles[idx].1, 1.0, v) {
+                        return Some(rgba);
+                    }
+                }
+            }
+            if on_y_edge {
+                if let Some(&idx) = self.index.get(&TileKey::new(level, tx, ty - 1)) {
+                    let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
+                    if let Some(rgba) = sample_tex_rgba_box4(&self.tiles[idx].1, u, 1.0) {
+                        return Some(rgba);
+                    }
+                }
+            }
+            None
+        };
+
+        // Prefer the finest available level at or below `max_level`.
+        let mut mask = self.level_mask & cap_mask;
+        while mask != 0 {
+            let level = (31 - mask.leading_zeros()) as u8;
+            mask &= !(1u32 << level);
+            if let Some(rgba) = sample_level(level) {
+                return Some(rgba);
+            }
+        }
+
+        // Fallback: coarsest available level above `max_level` (keeps coverage even if only fine tiles exist).
+        let mut over = self.level_mask & !cap_mask;
+        while over != 0 {
+            let level = over.trailing_zeros() as u8;
+            over &= !(1u32 << level);
+            if let Some(rgba) = sample_level(level) {
+                return Some(rgba);
             }
         }
         None
@@ -560,6 +670,29 @@ impl<'a> EarthOceanContext<'a> {
     }
 }
 
+/// Context passed to [`EarthPlugin::on_world_sync`] for synchronizing plugin-managed
+/// [`crate::world::EarthWorld`] objects on each frame tick.
+pub struct EarthWorldSyncContext<'a> {
+    pub input: &'a EarthInput,
+    pub low_level: EarthLowLevelState,
+    pub altitude_m: f64,
+    pub dt_s: f64,
+    pub sim_time_s: f64,
+    pub is_dragging: bool,
+    /// Geodetic position of the active camera eye (WGS84 lat/lon + ellipsoid height).
+    pub camera_eye_geo: crate::geodesy::Geodetic,
+    /// Active camera eye position in ECEF metres.
+    pub camera_eye_ecef: [f64; 3],
+    /// Unit camera forward vector in ECEF.
+    pub camera_forward_ecef: [f64; 3],
+    /// Unit camera right vector in ECEF.
+    pub camera_right_ecef: [f64; 3],
+    /// Unit camera up vector in ECEF.
+    pub camera_up_ecef: [f64; 3],
+    pub surface_field: Option<&'a crate::surface_field::SurfaceDistanceField>,
+    pub world: &'a mut crate::world::EarthWorld,
+}
+
 /// Extensible plugin trait for `strata_earth` world rendering and mid-work injection.
 pub trait EarthPlugin: Send + 'static {
     /// Stable unique identifier (e.g. `"city_lights"`, `"precipitation"`, `"ocean_waves"`).
@@ -577,6 +710,11 @@ pub trait EarthPlugin: Send + 'static {
 
     /// Updates the plugin's runtime enabled state.
     fn set_enabled(&mut self, _enabled: bool) {}
+
+    /// Returns `true` if this plugin needs the background [`crate::surface_field::SurfaceDistanceField`].
+    fn requires_surface_distance_field(&self) -> bool {
+        false
+    }
 
     /// Returns `true` while the plugin needs continuous per-frame animation ticks.
     fn wants_animation_tick(&self, _ctx: &EarthPluginFrameContext<'_>) -> bool {
@@ -639,6 +777,20 @@ pub trait EarthPlugin: Send + 'static {
     /// Fast O(1) GPU-native ocean wave spectrum emission hook (zero CPU ocean polygon meshing).
     fn on_ocean_surface(&mut self, _ctx: &mut EarthOceanContext<'_>) -> Option<RetainedOceanSurface> {
         None
+    }
+
+    /// Synchronizes plugin-managed [`crate::world::EarthWorld`] objects for the current frame.
+    ///
+    /// Returning `true` signals [`crate::worker::EarthViewport`] to republish GPU geo instances.
+    fn on_world_sync(&mut self, _ctx: &mut EarthWorldSyncContext<'_>) -> bool {
+        false
+    }
+
+    /// Invoked when a `WORLD_SYNC` plugin is disabled or removed so it can despawn its objects cleanly.
+    ///
+    /// Returning `true` signals [`crate::worker::EarthViewport`] to republish GPU geo instances.
+    fn on_world_cleanup(&mut self, _world: &mut crate::world::EarthWorld) -> bool {
+        false
     }
 
     /// Optional read-only downcast handle for host inspection.
@@ -937,7 +1089,7 @@ impl EarthPluginRegistry {
                         if is_o {
                             ocean_dirty = true;
                         }
-                        if !is_p && !is_o {
+                        if !is_p && !is_o && !hooks.intersects(EarthPluginHooks::WORLD_SYNC) {
                             other_dirty = true;
                         }
                     }
@@ -1054,6 +1206,77 @@ impl EarthPluginRegistry {
             }
         }
         out
+    }
+
+    /// Returns `true` if any currently enabled plugin requires the background [`crate::surface_field::SurfaceDistanceField`].
+    pub(crate) fn any_requires_surface_distance_field(&self) -> bool {
+        let slots = self.collect_matching_slots(EarthPluginHooks::ALL);
+        for slot in slots {
+            if let Ok(plugin) = slot.inner.lock() {
+                if plugin.requires_surface_distance_field() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Runs [`EarthPlugin::on_world_sync`] across all active `WORLD_SYNC` plugins.
+    pub(crate) fn run_world_sync(&self, ctx: &mut EarthWorldSyncContext<'_>) -> bool {
+        let slots = self.collect_matching_slots(EarthPluginHooks::WORLD_SYNC);
+        let mut dirty = false;
+        for slot in slots {
+            if let Ok(mut plugin) = slot.inner.lock() {
+                if plugin.on_world_sync(ctx) {
+                    dirty = true;
+                }
+            }
+        }
+        dirty
+    }
+
+    /// Runs [`EarthPlugin::on_world_cleanup`] for a specific registered plugin `id` (regardless of enabled flag).
+    pub(crate) fn run_world_cleanup_for(
+        &self,
+        id: &str,
+        world: &mut crate::world::EarthWorld,
+    ) -> bool {
+        let slot = self
+            .inner
+            .read()
+            .ok()
+            .and_then(|guard| guard.slots.iter().find(|s| s.id == id).cloned());
+        if let Some(slot) = slot {
+            let hooks = EarthPluginHooks::from_bits_truncate(slot.hooks.load(Ordering::Relaxed));
+            if hooks.intersects(EarthPluginHooks::WORLD_SYNC) {
+                if let Ok(mut plugin) = slot.inner.lock() {
+                    return plugin.on_world_cleanup(world);
+                }
+            }
+        }
+        false
+    }
+
+    /// Runs [`EarthPlugin::on_world_cleanup`] for every `WORLD_SYNC` plugin currently registered.
+    pub(crate) fn run_world_cleanup_all(&self, world: &mut crate::world::EarthWorld) -> bool {
+        let slots: Vec<Arc<SharedPluginSlot>> = self
+            .inner
+            .read()
+            .ok()
+            .map(|guard| guard.slots.clone())
+            .unwrap_or_default();
+        let mut dirty = false;
+        for slot in slots {
+            let hooks = EarthPluginHooks::from_bits_truncate(slot.hooks.load(Ordering::Relaxed));
+            if hooks.intersects(EarthPluginHooks::WORLD_SYNC) {
+                if let Ok(mut plugin) = slot.inner.lock() {
+                    if plugin.on_world_cleanup(world) {
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        dirty
     }
 }
 

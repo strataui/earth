@@ -1,6 +1,6 @@
 [package]
 name = "strata-earth"
-version = "0.1.4"
+version = "0.1.5"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -17,8 +17,15 @@ name = "strata_earth"
 path = "src/lib.rs"
 
 [features]
-default = []
+default = ["embedded-basemap", "network"]
+# Embeds the compiled-in z=0..=4 `assets/base_world_map.pack` for instant offline frame-0 imagery.
+# Disable with `default-features = false` for lightweight commercial/offline bundles.
+embedded-basemap = []
+# Built-in HTTP/HTTPS transport via `ureq` + `rustls`. Disable with `default-features = false`
+# to drop network/TLS dependencies when using offline packs or a custom `TileSource`/`HttpTransport`.
+network = ["dep:ureq"]
 widget = ["dep:strata-ui", "dep:strata-device"]
+ships = []
 
 [dependencies]
 strata-primitives = { workspace = true }
@@ -28,7 +35,7 @@ strata-render = { workspace = true }
 strata-device = { workspace = true, optional = true }
 strata-ui = { workspace = true, optional = true }
 flate2 = "1.0"
-ureq = { version = "2.12", default-features = false, features = ["tls"] }
+ureq = { version = "2.12", default-features = false, features = ["tls"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [target.'cfg(unix)'.dependencies]

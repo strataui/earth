@@ -11,6 +11,9 @@ pub mod descriptor;
 pub mod events;
 pub mod geodesy;
 pub mod gltf;
+pub mod gpu_extension;
+pub mod gpu_ocean;
+pub mod gpu_splashes;
 pub mod json;
 pub mod labels;
 pub mod ocean;
@@ -19,6 +22,9 @@ pub mod precipitation;
 pub mod raycast;
 pub mod satellites;
 pub mod scene;
+pub mod ship_impostors;
+#[cfg(feature = "ships")]
+pub mod ships;
 pub mod skybox;
 pub mod spatial_seed;
 pub mod surface_field;
@@ -52,6 +58,10 @@ pub use astro::{
     unix_to_julian_date, CloudMapResolution, GlobalCloudMapStore, LocalClockTime,
     DEFAULT_CLOUD_MAP_URL,
 };
+#[cfg(feature = "ships")]
+pub use ships::{
+    ActiveShipInfo, ShipModelAsset, ShipModelQuality, ShipSeaClass, ShipsConfig, ShipsPlugin,
+};
 pub use skybox::{
     blend_composite_cubemap, cubemap_face_dir, decode_ssky, encode_ssky_jpeg, encode_ssky_png,
     healpix_nest_index, icrs_to_galactic, project_hips_allsky_to_cubemap,
@@ -82,7 +92,7 @@ pub use events::{
     EarthPointerEvent, EarthWheelEvent,
 };
 pub use geodesy::{
-    build_tile_local_rtc_mesh, build_tile_local_rtc_mesh_morphed, clamp_latitude,
+    build_tile_local_rtc_mesh, build_tile_local_rtc_mesh_morphed, clamp_bathymetry_m, clamp_latitude,
     compute_seamless_25d_blend, compute_tile_sse, depth_range, ecef_to_geodetic,
     geodetic_bearing_deg, geodetic_delta_enu_m, geodetic_distance_m, geodetic_to_ecef,
     heading_deg_from_enu, horizon_distance_m, is_canonical_2d_morph, is_tile_horizon_culled,
@@ -102,13 +112,14 @@ pub use geodesy::{
     TileKey, TileProjection, TileTextureResolution, CANONICAL_2D_MORPH_THRESHOLD, GLOBE_ALTITUDE_M,
     MAX_QUADTREE_LEAVES,
 };
-pub use gltf::{parse_glb_mesh, WeatherConfig, WeatherMesh};
+pub use gltf::{parse_glb_mesh, parse_glb_submeshes, WeatherConfig, WeatherMesh};
 pub use ocean::{classify_non_land_water, compute_coastal_sdf_grid, OceanWavesPlugin};
 pub use plugins::{
     sample_land_mask_at, CelestialPlugin, CityLightsPlugin, EarthDynamicOverlayContext,
     EarthOceanContext, EarthParticleContext, EarthPlugin, EarthPluginFrameContext,
     EarthPluginHooks, EarthPluginRegistry, EarthTextureInjector, EarthTileBuildContext,
-    EarthWorldBuildContext, LoadedTileImagerySnapshot, SatellitesPlugin, WeatherPlugin,
+    EarthWorldBuildContext, EarthWorldSyncContext, LoadedTileImagerySnapshot, SatellitesPlugin,
+    WeatherPlugin,
 };
 pub use precipitation::{
     climatological_sea_level_temp_c, compute_precipitation_phase, isa_pressure_hpa,
@@ -147,6 +158,7 @@ pub use tiles::{
     MockHttpTransport, NeighborElevationEdges, NetworkTileSource, NetworkTileStats,
     StandardHttpTransport, TextureSlot, TileElevation, TileElevationPreset, TileError, TileImage,
     TileProviderConfig, TileProviderPreset, TileRegistry, TileSource, DEFAULT_MAX_CACHE_BYTES,
+    fetch_kind_weight, ELEVATION_LANE_WORKERS,
 };
 pub use weather_api::{
     parse_open_meteo_weather_json, BaseWeatherConfig, FnWeatherProvider, OpenMeteoWeatherProvider,
@@ -168,6 +180,19 @@ pub use worker::{
 };
 pub use strata_style::types::Color;
 pub use world::{
-    EarthGeometry, EarthMaterial, EarthMeshId, EarthObject, EarthObjectId, EarthVertex,
-    EarthWorld, GeoOrientation, ObjectAnchor, ResolvedObjectTransform,
+    normalize_local_quat, quat_to_local_basis_enu, EarthGeometry, EarthMaterial, EarthMeshId,
+    EarthObject, EarthObjectId, EarthVertex, EarthWorld, GeoOrientation, ObjectAnchor,
+    ResolvedObjectTransform,
+};
+
+pub use gpu_extension::{EarthGpuExtension, EarthGpuFrameState};
+pub use gpu_ocean::{OceanFftTier, OceanGpuFrameInput, OCEAN_CASCADE_LENGTHS_M};
+pub use gpu_splashes::{cliff_splash_particle_budget, CliffSplashFrameInput, GpuCliffSplashPass};
+pub use ocean::{
+    select_coastal_sdf_span_tier, CliffSplashEmitter, CoastalReliefSnapshot,
+    COASTAL_SDF_SPAN_TIERS_M, MAX_CLIFF_SPLASH_EMITTERS,
+};
+pub use ship_impostors::{
+    bake_ship_impostor_atlas, GpuShipImpostorPass, ShipImpostorAtlas, ShipImpostorFrameInput,
+    ShipImpostorInstance, ShipImpostorModelMeta, ShipImpostorModelSpec, MAX_SHIP_IMPOSTORS,
 };

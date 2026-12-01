@@ -373,6 +373,33 @@ impl EarthCamera {
         self.placement_with_up(None)
     }
 
+    /// Computes camera eye geodetic coordinates and orthonormal ECEF camera basis
+    /// `(eye_geo, eye_ecef, forward_ecef, right_ecef, up_ecef)`.
+    pub fn eye_pose_ecef(
+        &self,
+        up_override: Option<DVec3>,
+    ) -> (Geodetic, [f64; 3], [f64; 3], [f64; 3], [f64; 3]) {
+        let p = self.placement_with_up(up_override);
+        let fwd = p.aim.sub(p.eye).normalize();
+        let right = {
+            let r = fwd.cross(p.up);
+            if r.length() > 1e-9 {
+                r.normalize()
+            } else {
+                LocalFrame::at(self.focus.lat_deg, self.focus.lon_deg).east
+            }
+        };
+        let up = right.cross(fwd).normalize();
+        let eye_geo = ecef_to_geodetic(p.eye);
+        (
+            eye_geo,
+            [p.eye.x, p.eye.y, p.eye.z],
+            [fwd.x, fwd.y, fwd.z],
+            [right.x, right.y, right.z],
+            [up.x, up.y, up.z],
+        )
+    }
+
     /// Resolves ECEF eye, aim, depth range, and optional custom up vector for arcball orientation.
     pub fn placement_with_up(&self, up_override: Option<DVec3>) -> CameraPlacement {
         let anchor = geodetic_to_ecef(self.focus);
@@ -2396,6 +2423,29 @@ pub fn retained_camera_uniforms_for_morph(
     )
 }
 
+/// Maximum depth (metres below sea level) that tile meshes keep for sea-floor relief.
+pub const SEABED_MAX_DEPTH_M: f64 = 35.0;
+
+/// Smoothly limits raw sea-floor bathymetry to `[-SEABED_MAX_DEPTH_M, 0]` metres.
+///
+/// Land and shallow positive heights pass through unchanged. Negative heights use a
+/// hyperbolic roll-off `-(35 * tanh(|h| / 60))`, which stays continuous and monotonic,
+/// preserves coastal-shelf slopes near zero and flattens abyssal depths. This keeps the
+/// dedicated sea surface at exactly `0 m` while preventing vertical sea-floor cliffs next to
+/// tiles whose elevation has not streamed in yet.
+#[inline]
+pub fn clamp_bathymetry_m(height_m: f64) -> f64 {
+    if height_m >= 0.0 || !height_m.is_finite() {
+        if height_m.is_finite() {
+            height_m
+        } else {
+            0.0
+        }
+    } else {
+        -(SEABED_MAX_DEPTH_M * (height_m.abs() / 60.0).tanh())
+    }
+}
+
 /// Builds a tile-local RTC [`strata_render::scene3d::RetainedTileMesh`] relative to the tile's
 /// `center_ecef` once per `(TileKey, dem_revision)`.
 #[allow(clippy::too_many_arguments)]
@@ -2521,7 +2571,7 @@ pub fn build_tile_local_rtc_mesh_morphed(
                     } else {
                         crate::scene::uv_in_tile(elevation_tile, lat_row, sample_lon)
                     };
-                    elev_grid.sample_bilinear(tu, tv) as f64
+                    clamp_bathymetry_m(elev_grid.sample_bilinear(tu, tv) as f64)
                 })
                 .unwrap_or(0.0);
             let (p, radial) = project_point(lat_row, lon, height);
@@ -2645,6 +2695,50 @@ pub fn build_tile_local_rtc_mesh_morphed(
 #[cfg(test)]
 mod metric_tests {
     use super::*;
+
+    #[test]
+    fn bathymetry_clamp_is_monotonic_bounded_and_land_preserving() {
+        assert_eq!(clamp_bathymetry_m(0.0), 0.0);
+        assert_eq!(clamp_bathymetry_m(1234.5), 1234.5);
+        assert_eq!(clamp_bathymetry_m(f64::NAN), 0.0);
+        let mut prev = 0.0;
+        for depth in [-1.0, -5.0, -25.0, -60.0, -200.0, -1_000.0, -3_800.0, -11_000.0] {
+            let h = clamp_bathymetry_m(depth);
+            assert!(h <= prev, "monotonic: {h} <= {prev}");
+            assert!(h >= -SEABED_MAX_DEPTH_M - 1e-9, "bounded: {h}");
+            prev = h;
+        }
+        // Near the shoreline the slope is preserved (35/60 ~= 0.583 of the raw slope).
+        assert!((clamp_bathymetry_m(-1.0) + 0.583).abs() < 0.01);
+        assert!(clamp_bathymetry_m(-11_000.0) > -35.001);
+    }
+
+    #[test]
+    fn deep_ocean_dem_never_pulls_tile_mesh_below_seabed_limit() {
+        let key = TileKey::new(6, 10, 24);
+        let bounds = tile_bounds_mercator(key);
+        let deep = crate::tiles::TileElevation {
+            width: 4,
+            height: 4,
+            heights_m: vec![-3_800.0; 16],
+        };
+        let flat = build_tile_local_rtc_mesh(key, bounds, 5, None, key, false, 0.0, 1, 0);
+        let mesh = build_tile_local_rtc_mesh(key, bounds, 5, Some(&deep), key, false, 0.0, 1, 0);
+        assert_eq!(flat.vertices.len(), mesh.vertices.len());
+        let mut max_delta = 0.0f32;
+        for (a, b) in flat.vertices.iter().zip(mesh.vertices.iter()) {
+            let d = ((a.pos_u[0] - b.pos_u[0]).powi(2)
+                + (a.pos_u[1] - b.pos_u[1]).powi(2)
+                + (a.pos_u[2] - b.pos_u[2]).powi(2))
+            .sqrt();
+            max_delta = max_delta.max(d);
+        }
+        assert!(
+            (max_delta as f64) <= SEABED_MAX_DEPTH_M + 1.0,
+            "abyssal depth must be clamped, got {max_delta} m"
+        );
+        assert!(max_delta > 30.0, "deep water still sits at the clamped floor");
+    }
 
     #[test]
     fn offset_and_delta_enu_roundtrip_mid_high_and_antimeridian() {

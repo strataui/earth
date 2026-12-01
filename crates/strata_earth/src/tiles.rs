@@ -1356,6 +1356,11 @@ impl LruTileCache {
         }
     }
 
+    /// Whether elevation for `key` is resident, without cloning it or touching LRU order.
+    pub fn has_elevation(&self, key: TileKey) -> bool {
+        self.map.contains_key(&TileDataKey::Elevation(key))
+    }
+
     /// Peeks cached elevation without updating LRU order or needing mutable access.
     pub fn peek_elevation(&self, key: TileKey) -> Option<TileElevation> {
         let &idx = self.map.get(&TileDataKey::Elevation(key))?;
@@ -1934,12 +1939,14 @@ pub trait HttpTransport: Send + Sync + 'static {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, TileError>;
 }
 
-/// Standard production HTTP/HTTPS transport using pure-Rust `ureq` + `rustls`.
+/// Standard production HTTP/HTTPS transport using pure-Rust `ureq` + `rustls` when the
+/// `network` feature is enabled (gracefully returns an offline transport error when disabled).
 #[derive(Debug, Clone)]
 pub struct StandardHttpTransport {
     user_agent: String,
     timeout_ms: u64,
     headers: Vec<(String, String)>,
+    #[cfg(feature = "network")]
     agent: ureq::Agent,
 }
 
@@ -1948,6 +1955,7 @@ impl Default for StandardHttpTransport {
         let timeout_ms = 10_000;
         let user_agent =
             "StrataEarth/0.1 (SlippyTileStreaming; https://github.com/strataui)".to_string();
+        #[cfg(feature = "network")]
         let agent = ureq::AgentBuilder::new()
             .timeout(std::time::Duration::from_millis(timeout_ms))
             .user_agent(&user_agent)
@@ -1956,6 +1964,7 @@ impl Default for StandardHttpTransport {
             user_agent,
             timeout_ms,
             headers: Vec::new(),
+            #[cfg(feature = "network")]
             agent,
         }
     }
@@ -1968,19 +1977,25 @@ impl StandardHttpTransport {
 
     pub fn with_user_agent(mut self, ua: impl Into<String>) -> Self {
         self.user_agent = ua.into();
-        self.agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_millis(self.timeout_ms))
-            .user_agent(&self.user_agent)
-            .build();
+        #[cfg(feature = "network")]
+        {
+            self.agent = ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_millis(self.timeout_ms))
+                .user_agent(&self.user_agent)
+                .build();
+        }
         self
     }
 
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = timeout_ms;
-        self.agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_millis(self.timeout_ms))
-            .user_agent(&self.user_agent)
-            .build();
+        #[cfg(feature = "network")]
+        {
+            self.agent = ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_millis(self.timeout_ms))
+                .user_agent(&self.user_agent)
+                .build();
+        }
         self
     }
 
@@ -2006,24 +2021,34 @@ impl StandardHttpTransport {
 
 impl HttpTransport for StandardHttpTransport {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, TileError> {
-        let mut req = self.agent.get(url).set(
-            "Accept",
-            "image/png,image/jpeg,image/webp,application/json,*/*",
-        );
-        for (name, val) in &self.headers {
-            req = req.set(name, val);
-        }
-        let resp = req
-            .call()
-            .map_err(|e| TileError::Transport(format!("HTTP/HTTPS fetch failed for {url}: {e}")))?;
+        #[cfg(feature = "network")]
+        {
+            let mut req = self.agent.get(url).set(
+                "Accept",
+                "image/png,image/jpeg,image/webp,application/json,*/*",
+            );
+            for (name, val) in &self.headers {
+                req = req.set(name, val);
+            }
+            let resp = req.call().map_err(|e| {
+                TileError::Transport(format!("HTTP/HTTPS fetch failed for {url}: {e}"))
+            })?;
 
-        use std::io::Read;
-        let mut bytes = Vec::with_capacity(32 * 1024);
-        resp.into_reader()
-            .take(32 * 1024 * 1024)
-            .read_to_end(&mut bytes)
-            .map_err(|e| TileError::Transport(format!("HTTP read body failed for {url}: {e}")))?;
-        Ok(bytes)
+            use std::io::Read;
+            let mut bytes = Vec::with_capacity(32 * 1024);
+            resp.into_reader()
+                .take(32 * 1024 * 1024)
+                .read_to_end(&mut bytes)
+                .map_err(|e| TileError::Transport(format!("HTTP read body failed for {url}: {e}")))?;
+            Ok(bytes)
+        }
+        #[cfg(not(feature = "network"))]
+        {
+            let _ = (&self.user_agent, self.timeout_ms, &self.headers);
+            Err(TileError::Transport(format!(
+                "HTTP/HTTPS transport disabled for {url} (compile strata-earth with the `network` feature or supply a custom HttpTransport)"
+            )))
+        }
     }
 }
 
@@ -2537,6 +2562,41 @@ impl TileProviderConfig {
     }
 }
 
+/// Coarse DEM pyramid levels (`z <= 10`) form a continuous regional relief blanket and win
+/// every scheduling decision.
+pub const FETCH_WEIGHT_COARSE_ELEVATION: f64 = 340_000.0;
+/// Coarse base imagery (`z <= 9`) keeps continents and coastlines coloured while detail loads.
+pub const FETCH_WEIGHT_COARSE_IMAGERY: f64 = 290_000.0;
+/// Visible DEM tiles (`z >= 11`) lead fine imagery so geometry never trails texture refinement.
+pub const FETCH_WEIGHT_FINE_ELEVATION: f64 = 260_000.0;
+/// Fine base imagery (`z >= 10`).
+pub const FETCH_WEIGHT_FINE_IMAGERY: f64 = 200_000.0;
+/// Night-lights overlay tiles.
+pub const FETCH_WEIGHT_NIGHT_LIGHTS: f64 = 50_000.0;
+/// Fetch workers reserved exclusively for elevation tiles so a burst of fine imagery requests
+/// can never stall heightmap streaming.
+pub const ELEVATION_LANE_WORKERS: usize = 2;
+/// Coarsest ancestor level pre-warmed when a DEM tile misses every cache.
+const ELEVATION_PREWARM_MIN_LEVEL: u8 = 6;
+
+/// Scheduling weight of a tile fetch. Elevation tasks only exist while the heightmap is
+/// enabled, so this makes the priority model elevation-first exactly when it matters.
+pub fn fetch_kind_weight(is_elevation: bool, is_night: bool, level: u8) -> f64 {
+    if is_elevation {
+        if level <= 10 {
+            FETCH_WEIGHT_COARSE_ELEVATION
+        } else {
+            FETCH_WEIGHT_FINE_ELEVATION
+        }
+    } else if is_night {
+        FETCH_WEIGHT_NIGHT_LIGHTS
+    } else if level <= 9 {
+        FETCH_WEIGHT_COARSE_IMAGERY
+    } else {
+        FETCH_WEIGHT_FINE_IMAGERY
+    }
+}
+
 struct FetchTask {
     key: TileDataKey,
     tile: TileKey,
@@ -2602,10 +2662,13 @@ impl DynamicFetchQueue {
         gen_score + task.kind_weight + zoom_bias - norm_dist * 400.0
     }
 
-    fn pop_best(&mut self) -> Option<FetchTask> {
+    fn pop_best_filtered(&mut self, elevation_only: bool) -> Option<FetchTask> {
         let mut best_key: Option<TileDataKey> = None;
         let mut best_score = f64::NEG_INFINITY;
         for (k, t) in &self.tasks {
+            if elevation_only && !t.is_elevation {
+                continue;
+            }
             let s = self.task_score(t);
             if s > best_score {
                 best_score = s;
@@ -2647,7 +2710,8 @@ pub struct NetworkTileSource {
     on_tile_ready: TileReadySlot,
     stats: NetworkTileStats,
     default_tile_size: u32,
-    sync_disk_budget: usize,
+    sync_imagery_disk_budget: usize,
+    sync_elev_disk_budget: usize,
 }
 
 impl NetworkTileSource {
@@ -2726,7 +2790,8 @@ impl NetworkTileSource {
             on_tile_ready,
             stats: NetworkTileStats::default(),
             default_tile_size: 256,
-            sync_disk_budget: usize::MAX,
+            sync_imagery_disk_budget: usize::MAX,
+            sync_elev_disk_budget: usize::MAX,
         }
     }
 
@@ -2765,6 +2830,7 @@ impl NetworkTileSource {
             let _ = std::thread::Builder::new()
                 .name(format!("strata-tile-fetcher-{idx}"))
                 .spawn(move || loop {
+                    let elevation_lane = idx < ELEVATION_LANE_WORKERS;
                     let task = {
                         let (lock, cv) = &*q;
                         let mut guard = match lock.lock() {
@@ -2775,7 +2841,7 @@ impl NetworkTileSource {
                             if guard.shutdown {
                                 return;
                             }
-                            if let Some(t) = guard.pop_best() {
+                            if let Some(t) = guard.pop_best_filtered(elevation_lane) {
                                 break t;
                             }
                             guard = match cv.wait(guard) {
@@ -3346,7 +3412,7 @@ impl NetworkTileSource {
             existing.generation = gen;
             existing.provider_gen = pgen;
             existing.kind_weight = kind_weight.max(existing.kind_weight);
-            cv.notify_one();
+            cv.notify_all();
             return;
         }
         let url = format_tile_url(
@@ -3370,7 +3436,7 @@ impl NetworkTileSource {
                 disk_cache_path,
             },
         );
-        cv.notify_one();
+        cv.notify_all();
         if is_disk_hit {
             self.stats.disk_cache_hits += 1;
         } else {
@@ -3425,8 +3491,8 @@ impl NetworkTileSource {
             };
             if let Some(ref path) = parent_disk {
                 if path.is_file() {
-                    if self.sync_disk_budget > 0 {
-                        self.sync_disk_budget = self.sync_disk_budget.saturating_sub(1);
+                    if self.sync_imagery_disk_budget > 0 {
+                        self.sync_imagery_disk_budget = self.sync_imagery_disk_budget.saturating_sub(1);
                         if let Ok(bytes) = std::fs::read(path) {
                             match Self::decode_imagery_bytes(&bytes, self.default_tile_size) {
                                 Ok(img) => {
@@ -3475,6 +3541,49 @@ impl NetworkTileSource {
         }
     }
 
+    /// Coarse-first DEM pre-warm: when a DEM tile misses every cache, also queue its ancestors at
+    /// `z - 2`, `z - 4`, ... down to `z = 6` (skipping cached or known-missing ones) so the
+    /// visible neighbourhood always has a coarse relief blanket and never shows isolated flat
+    /// holes next to loaded tiles.
+    fn prewarm_elevation_ancestors(&mut self, leaf: TileKey, template: &str) {
+        let mut level = leaf.level;
+        while level >= ELEVATION_PREWARM_MIN_LEVEL + 2 {
+            level -= 2;
+            let mut anc = leaf;
+            while anc.level > level {
+                match anc.parent() {
+                    Some(p) => anc = p,
+                    None => return,
+                }
+            }
+            if anc.level > self.elevation_max_level || self.cache.has_elevation(anc) {
+                continue;
+            }
+            let data_key = TileDataKey::Elevation(anc);
+            let (lock, _) = &*self.queue;
+            let skip = lock
+                .lock()
+                .map(|g| {
+                    g.in_flight.contains(&(data_key, g.elev_provider_gen))
+                        || g.not_found_keys.contains(&(data_key, g.elev_provider_gen))
+                })
+                .unwrap_or(true);
+            if skip {
+                continue;
+            }
+            let disk_path = self.elevation_disk_path(anc);
+            self.enqueue_fetch(
+                data_key,
+                anc,
+                fetch_kind_weight(true, false, anc.level),
+                template,
+                true,
+                disk_path,
+                false,
+            );
+        }
+    }
+
     fn fetch_image_layer(
         &mut self,
         key: TileKey,
@@ -3515,12 +3624,12 @@ impl NetworkTileSource {
         } else {
             TileDataKey::Imagery(key)
         };
-        let weight = if is_night { 50_000.0 } else { 200_000.0 };
+        let weight = fetch_kind_weight(false, is_night, key.level);
 
         if let Some(ref path) = disk_path {
             if path.is_file() {
-                if self.sync_disk_budget > 0 {
-                    self.sync_disk_budget = self.sync_disk_budget.saturating_sub(1);
+                if self.sync_imagery_disk_budget > 0 {
+                    self.sync_imagery_disk_budget = self.sync_imagery_disk_budget.saturating_sub(1);
                     if let Ok(bytes) = std::fs::read(path) {
                         match Self::decode_imagery_bytes(&bytes, self.default_tile_size) {
                             Ok(img) => {
@@ -3567,8 +3676,10 @@ impl Drop for NetworkTileSource {
 
 impl TileSource for NetworkTileSource {
     fn begin_frame(&mut self, focus: Geodetic, altitude_m: f64) {
-        const MAX_SYNC_DISK_DECODES_PER_FRAME: usize = 24;
-        self.sync_disk_budget = MAX_SYNC_DISK_DECODES_PER_FRAME;
+        const MAX_SYNC_IMAGERY_DISK_DECODES_PER_FRAME: usize = 12;
+        const MAX_SYNC_ELEV_DISK_DECODES_PER_FRAME: usize = 12;
+        self.sync_imagery_disk_budget = MAX_SYNC_IMAGERY_DISK_DECODES_PER_FRAME;
+        self.sync_elev_disk_budget = MAX_SYNC_ELEV_DISK_DECODES_PER_FRAME;
         if let Ok(mut guard) = self.queue.0.lock() {
             guard.generation = guard.generation.wrapping_add(1).max(1);
             guard.focus_lat = focus.lat_deg;
@@ -3582,7 +3693,8 @@ impl TileSource for NetworkTileSource {
     }
 
     fn end_frame(&mut self) {
-        self.sync_disk_budget = usize::MAX;
+        self.sync_imagery_disk_budget = usize::MAX;
+        self.sync_elev_disk_budget = usize::MAX;
         let cancelled = if let Ok(mut guard) = self.queue.0.lock() {
             let gen = guard.generation;
             let before = guard.tasks.len();
@@ -3627,11 +3739,11 @@ impl TileSource for NetworkTileSource {
         }
 
         let disk_path = self.elevation_disk_path(key);
-        let elev_weight = 100_000.0;
+        let elev_weight = fetch_kind_weight(true, false, key.level);
         if let Some(ref path) = disk_path {
             if path.is_file() {
-                if self.sync_disk_budget > 0 {
-                    self.sync_disk_budget = self.sync_disk_budget.saturating_sub(1);
+                if self.sync_elev_disk_budget > 0 {
+                    self.sync_elev_disk_budget = self.sync_elev_disk_budget.saturating_sub(1);
                     if let Ok(bytes) = std::fs::read(path) {
                         if let Ok(elev) =
                             Self::decode_elevation_bytes(&bytes, self.elevation_encoding)
@@ -3666,6 +3778,7 @@ impl TileSource for NetworkTileSource {
             disk_path,
             false,
         );
+        self.prewarm_elevation_ancestors(key, &template);
         Ok(None)
     }
 

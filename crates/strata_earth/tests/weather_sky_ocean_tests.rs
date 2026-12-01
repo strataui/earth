@@ -318,8 +318,8 @@ fn ocean_wind_crossfade_is_monotonic_without_phase_jump_and_coastal_sdf_is_exact
     let oc_coast = f_coast.ocean.as_ref().expect("coastal ocean");
     assert!(oc_coast.coastal_shoaling);
     let sdf_tex = oc_coast.coastal_sdf.as_ref().expect("coastal SDF texture");
-    assert_eq!(sdf_tex.width, 128);
-    assert_eq!(sdf_tex.height, 128);
+    assert_eq!(sdf_tex.width, 256);
+    assert_eq!(sdf_tex.height, 256);
 }
 
 #[test]
@@ -332,8 +332,8 @@ fn coastal_shoaling_main_thread_is_o1_and_unchanged_pan_preserves_sdf_revision()
     let f0 = vp.retained_scene().snapshot_terrain().expect("coastal frame 0");
     let oc0 = f0.ocean.as_ref().expect("coastal ocean 0");
     let sdf0 = oc0.coastal_sdf.as_ref().expect("coastal SDF 0");
-    assert_eq!(sdf0.width, 128);
-    assert_eq!(sdf0.height, 128);
+    assert_eq!(sdf0.width, 256);
+    assert_eq!(sdf0.height, 256);
     let rev0 = sdf0.revision;
 
     // Repeated small camera updates inside the same quantized SDF cell with unchanged tiles
@@ -385,7 +385,7 @@ fn surface_distance_field_opt_in_works_without_ocean_waves_and_shares_single_pas
     let field_3d = vp
         .surface_distance_field()
         .expect("opt-in surface_distance_field must publish even when ocean_waves is off");
-    assert_eq!(field_3d.resolution(), (128, 128));
+    assert_eq!(field_3d.resolution(), (256, 256));
     assert!(!field_3d.is_draft());
     assert!(field_3d.cell_size_m() > 0.0);
     assert!(field_3d.contains(37.77, -122.65));
@@ -405,7 +405,7 @@ fn surface_distance_field_opt_in_works_without_ocean_waves_and_shares_single_pas
     let field_2d = vp
         .surface_distance_field()
         .expect("opt-in surface_distance_field must remain available in Mode2D");
-    assert_eq!(field_2d.resolution(), (128, 128));
+    assert_eq!(field_2d.resolution(), (256, 256));
 
     // 2. When ocean_waves.coastal_shoaling is enabled, EarthViewport::surface_distance_field()
     //    automatically shares the exact same single off-thread EDT revision with zero duplicate builds.

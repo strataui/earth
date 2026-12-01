@@ -41,6 +41,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use strata_render::camera64::DVec3;
 use strata_render::scene3d::{
     Background3D, RetainedCameraUniforms, RetainedDynamicMesh, RetainedEnvironmentAssets,
@@ -216,6 +217,8 @@ pub(crate) struct GroundElevSnapshot {
     index: HashMap<TileKey, usize>,
     /// Bitmask of zoom levels present in `patches` (`bit z` set for zoom level `z`).
     level_mask: u32,
+    /// Deterministic content hash of all resident elevation patches for O(1) reactivity checks.
+    content_hash: u64,
 }
 
 impl Default for GroundElevSnapshot {
@@ -225,6 +228,7 @@ impl Default for GroundElevSnapshot {
             patches: Vec::new(),
             index: HashMap::new(),
             level_mask: 0,
+            content_hash: 0,
         }
     }
 }
@@ -270,10 +274,20 @@ impl GroundElevSnapshot {
         patches.sort_by_key(|(k, _, _)| (std::cmp::Reverse(k.level), k.x, k.y));
         let mut index = HashMap::with_capacity(patches.len());
         let mut level_mask = 0u32;
-        for (i, (key, _, _)) in patches.iter().enumerate() {
+        let mut content_hash = 0xcbf2_9ce4_8422_2325u64;
+        content_hash ^= match projection {
+            TileProjection::WebMercator => 1,
+            TileProjection::Geographic4326 => 2,
+        };
+        content_hash = content_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        for (i, (key, h, _)) in patches.iter().enumerate() {
             if key.level < 32 {
                 level_mask |= 1u32 << key.level;
                 index.entry(*key).or_insert(i);
+            }
+            for word in [key.level as u64, key.x as u64, key.y as u64, *h] {
+                content_hash ^= word;
+                content_hash = content_hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
         Self {
@@ -281,7 +295,18 @@ impl GroundElevSnapshot {
             patches,
             index,
             level_mask,
+            content_hash,
         }
+    }
+
+    #[inline]
+    pub(crate) fn content_hash(&self) -> u64 {
+        self.content_hash
+    }
+
+    #[inline]
+    pub(crate) fn has_elevation_data(&self) -> bool {
+        self.level_mask != 0
     }
 
     /// O(1) elevation lookup using precomputed normalized tile-grid coordinates `(gx, gy)`.
@@ -373,6 +398,188 @@ fn tile_sub_uv_in_ancestor(child: TileKey, ancestor: TileKey) -> (f32, f32, f32,
     (u0, v0, u1, v1)
 }
 
+/// Duration of smooth cubic ease-out elevation morph-in when a finer DEM tile arrives.
+const DEM_MORPH_DURATION: Duration = Duration::from_millis(250);
+/// Minimum max height difference (metres) before starting a smooth DEM morph.
+const DEM_MORPH_MIN_DELTA_M: f32 = 1.5;
+/// Quantization steps over the morph window (24 steps over 250 ms ~= 96 Hz granularity).
+const DEM_MORPH_QUANT_STEPS: f32 = 24.0;
+
+#[derive(Clone)]
+struct TileElevMorphState {
+    prev_grid: Vec<f32>,
+    target_grid: Vec<f32>,
+    grid: u32,
+    target_hash: u64,
+    started_at: Instant,
+}
+
+#[derive(Clone)]
+struct LastResolvedLeafElev {
+    elev_tile: TileKey,
+    elev_hash: u64,
+    elev: Option<Arc<TileElevation>>,
+    is_exact: bool,
+    is_synthesized: bool,
+    last_used_frame: u64,
+}
+
+fn sample_leaf_elev_grid(
+    leaf: TileKey,
+    elev_tile: TileKey,
+    elev: Option<&TileElevation>,
+    grid: u32,
+) -> Vec<f32> {
+    let n = grid.max(2) as usize;
+    let Some(e) = elev else {
+        return vec![0.0; n * n];
+    };
+    let (u0, v0, u1, v1) = if leaf.level >= elev_tile.level {
+        tile_sub_uv_in_ancestor(leaf, elev_tile)
+    } else {
+        (0.0, 0.0, 1.0, 1.0)
+    };
+    let mut out = Vec::with_capacity(n * n);
+    let denom = (n - 1) as f32;
+    for row in 0..n {
+        let tv = row as f32 / denom;
+        let sv = v0 + (v1 - v0) * tv;
+        for col in 0..n {
+            let tu = col as f32 / denom;
+            let su = u0 + (u1 - u0) * tu;
+            out.push(e.sample_bilinear(su, sv));
+        }
+    }
+    out
+}
+
+fn max_abs_elev_delta_m(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b.iter())
+        .fold(0.0f32, |acc, (&x, &y)| acc.max((x - y).abs()))
+}
+
+fn blend_elev_grids(prev: &[f32], target: &[f32], grid: u32, alpha: f32) -> TileElevation {
+    let n = grid.max(2);
+    let t = alpha.clamp(0.0, 1.0);
+    let heights_m = prev
+        .iter()
+        .zip(target.iter())
+        .map(|(&p, &q)| p + (q - p) * t)
+        .collect();
+    TileElevation {
+        width: n,
+        height: n,
+        heights_m,
+    }
+}
+
+/// Ensures adjacent same-level leaves share identical border elevations when either side is
+/// mid-morph so morphing tiles stay 0.0 m watertight with zero edge cracks.
+fn reconcile_same_level_morph_borders(
+    working_elevs: &mut HashMap<TileKey, ResolvedLeafElev>,
+    morphing_leaves: &HashSet<TileKey>,
+    grid: u32,
+) {
+    if morphing_leaves.is_empty() {
+        return;
+    }
+    let n = grid.max(2) as usize;
+    let mut keys: Vec<TileKey> = morphing_leaves.iter().copied().collect();
+    keys.sort_by_key(|k| (k.level, k.y, k.x));
+
+    // Snap each morphing leaf's shared edge against any resident same-level neighbor:
+    // - If neighbor is settled (not morphing), adopt neighbor's edge directly.
+    // - If neighbor is also morphing, average both sides symmetrically.
+    let mut edge_patches: HashMap<TileKey, Vec<f32>> = HashMap::new();
+    for &leaf in &keys {
+        if leaf.level == 0 {
+            continue;
+        }
+        let Some(cur) = working_elevs.get(&leaf) else {
+            continue;
+        };
+        let mut buf = sample_leaf_elev_grid(leaf, cur.elev_tile, cur.elev.as_deref(), grid);
+        let max_axis = leaf.tiles_per_axis();
+        let mut modified = false;
+
+        // East neighbor (x + 1): our col n-1 <-> neighbor col 0
+        if leaf.x + 1 < max_axis {
+            let nb = TileKey::new(leaf.level, leaf.x + 1, leaf.y);
+            if let Some(nw) = working_elevs.get(&nb) {
+                let nb_buf = sample_leaf_elev_grid(nb, nw.elev_tile, nw.elev.as_deref(), grid);
+                let both_morph = morphing_leaves.contains(&nb);
+                for r in 0..n {
+                    let a = buf[r * n + (n - 1)];
+                    let b = nb_buf[r * n];
+                    buf[r * n + (n - 1)] = if both_morph { 0.5 * (a + b) } else { b };
+                }
+                modified = true;
+            }
+        }
+        // West neighbor (x - 1): our col 0 <-> neighbor col n-1
+        if leaf.x > 0 {
+            let nb = TileKey::new(leaf.level, leaf.x - 1, leaf.y);
+            if let Some(nw) = working_elevs.get(&nb) {
+                let nb_buf = sample_leaf_elev_grid(nb, nw.elev_tile, nw.elev.as_deref(), grid);
+                let both_morph = morphing_leaves.contains(&nb);
+                for r in 0..n {
+                    let a = buf[r * n];
+                    let b = nb_buf[r * n + (n - 1)];
+                    buf[r * n] = if both_morph { 0.5 * (a + b) } else { b };
+                }
+                modified = true;
+            }
+        }
+        // North neighbor (y - 1): our row 0 <-> neighbor row n-1
+        if leaf.y > 0 {
+            let nb = TileKey::new(leaf.level, leaf.x, leaf.y - 1);
+            if let Some(nw) = working_elevs.get(&nb) {
+                let nb_buf = sample_leaf_elev_grid(nb, nw.elev_tile, nw.elev.as_deref(), grid);
+                let both_morph = morphing_leaves.contains(&nb);
+                for c in 0..n {
+                    let a = buf[c];
+                    let b = nb_buf[(n - 1) * n + c];
+                    buf[c] = if both_morph { 0.5 * (a + b) } else { b };
+                }
+                modified = true;
+            }
+        }
+        // South neighbor (y + 1): our row n-1 <-> neighbor row 0
+        if leaf.y + 1 < max_axis {
+            let nb = TileKey::new(leaf.level, leaf.x, leaf.y + 1);
+            if let Some(nw) = working_elevs.get(&nb) {
+                let nb_buf = sample_leaf_elev_grid(nb, nw.elev_tile, nw.elev.as_deref(), grid);
+                let both_morph = morphing_leaves.contains(&nb);
+                for c in 0..n {
+                    let a = buf[(n - 1) * n + c];
+                    let b = nb_buf[c];
+                    buf[(n - 1) * n + c] = if both_morph { 0.5 * (a + b) } else { b };
+                }
+                modified = true;
+            }
+        }
+
+        if modified {
+            edge_patches.insert(leaf, buf);
+        }
+    }
+
+    for (leaf, heights_m) in edge_patches {
+        let elev = TileElevation {
+            width: grid.max(2),
+            height: grid.max(2),
+            heights_m,
+        };
+        let h = hash_elevation_64(Some(&elev));
+        if let Some(entry) = working_elevs.get_mut(&leaf) {
+            entry.elev_tile = leaf;
+            entry.elev = Some(Arc::new(elev));
+            entry.elev_hash = h;
+        }
+    }
+}
+
 /// Persistent CPU cache converting visible LOD leaves into GPU-ready tile-local RTC meshes and textures.
 pub struct RetainedTerrainBuilder {
     meshes: HashMap<(TileKeyId, u32, bool), CachedMeshEntry>,
@@ -381,6 +588,10 @@ pub struct RetainedTerrainBuilder {
     plugin_textures: HashMap<u64, CachedPluginTexEntry>,
     cached_elev_arcs: HashMap<TileKey, (u64, Arc<TileElevation>)>,
     elev_mean_cache: HashMap<(TileKey, u64), f64>,
+    tile_elev_morph: HashMap<TileKey, TileElevMorphState>,
+    last_leaf_elevs: HashMap<TileKey, LastResolvedLeafElev>,
+    elev_rev: u64,
+    last_elev_content_hash: u64,
     ground_snapshot: Option<Arc<RwLock<Arc<GroundElevSnapshot>>>>,
     world: Arc<RwLock<EarthWorld>>,
     next_tex_id: u64,
@@ -473,6 +684,10 @@ impl RetainedTerrainBuilder {
             plugin_textures: HashMap::new(),
             cached_elev_arcs: HashMap::new(),
             elev_mean_cache: HashMap::new(),
+            tile_elev_morph: HashMap::new(),
+            last_leaf_elevs: HashMap::new(),
+            elev_rev: 0,
+            last_elev_content_hash: 0,
             ground_snapshot: Some(Arc::new(RwLock::new(Arc::new(GroundElevSnapshot::default())))),
             world: Arc::new(RwLock::new(EarthWorld::new())),
             next_tex_id,
@@ -654,6 +869,10 @@ impl RetainedTerrainBuilder {
             self.meshes.clear();
             self.cached_elev_arcs.clear();
             self.elev_mean_cache.clear();
+            self.tile_elev_morph.clear();
+            self.last_leaf_elevs.clear();
+            self.elev_rev = self.elev_rev.wrapping_add(1);
+            self.last_elev_content_hash = 0;
             if let Some(ref snap_lock) = self.ground_snapshot {
                 let fresh = Arc::new(GroundElevSnapshot::default());
                 let old = if let Ok(mut guard) = snap_lock.write() {
@@ -676,8 +895,23 @@ impl RetainedTerrainBuilder {
         self.last_cloud_rev
     }
 
+    /// Returns `true` while any visible tile is mid-way through a smooth 250 ms DEM morph-in.
+    #[inline]
+    pub fn has_active_elev_morphs(&self) -> bool {
+        !self.tile_elev_morph.is_empty()
+    }
+
+    /// Monotonically increasing revision bumped whenever resolved elevation data changes.
+    #[inline]
+    pub fn elev_revision(&self) -> u64 {
+        self.elev_rev
+    }
+
     /// Returns `true` when neither background cloudmap/skybox/satellites/plugins nor ocean waves require rebuilding.
     pub fn frame_cache_valid_for_fast_path(&self, input: &EarthInput) -> bool {
+        if !self.tile_elev_morph.is_empty() {
+            return false;
+        }
         if self.last_plugin_rev != self.plugins.revision() {
             return false;
         }
@@ -2010,6 +2244,7 @@ impl RetainedTerrainBuilder {
             dynamic_meshes: Vec::new(),
             geo_mesh_assets: Arc::default(),
             geo_instances: Arc::default(),
+            line_batches: Arc::default(),
             particle_layers: Arc::default(),
             particle_textures: Arc::default(),
             ocean: None,
@@ -2462,6 +2697,179 @@ impl RetainedTerrainBuilder {
                     }
                 }
 
+                // Pass 2D: dynamic smooth 250 ms ease-out DEM morph-in whenever a visible tile
+                // upgrades from flat/synthesized/coarse elevation to a newly arrived finer DEM.
+                if !is_flat_2d && input.elevation_enabled {
+                    let now = Instant::now();
+                    let mut visible_set: HashSet<TileKey> =
+                        HashSet::with_capacity(working_elevs.len());
+                    let mut morphing_leaves: HashSet<TileKey> = HashSet::new();
+                    let unique_leaves: Vec<TileKey> = working_elevs.keys().copied().collect();
+
+                    for leaf in unique_leaves {
+                        visible_set.insert(leaf);
+                        let Some(entry) = working_elevs.get(&leaf).cloned() else {
+                            continue;
+                        };
+                        let cur_grid = grid.max(2);
+
+                        // Trigger or retarget a smooth morph if this leaf was previously drawn
+                        // with coarser / missing / synthesized elevation and just upgraded.
+                        if let Some(prev) = self.last_leaf_elevs.get(&leaf) {
+                            let upgraded = entry.elev_hash != prev.elev_hash
+                                && ((prev.elev_hash == 0 && entry.elev_hash != 0)
+                                    || (prev.is_synthesized && !entry.is_synthesized)
+                                    || (!prev.is_exact && entry.is_exact)
+                                    || (entry.elev_tile.level > prev.elev_tile.level));
+                            if upgraded {
+                                let already_targeting = self
+                                    .tile_elev_morph
+                                    .get(&leaf)
+                                    .is_some_and(|m| m.target_hash == entry.elev_hash && m.grid == cur_grid);
+                                if !already_targeting {
+                                    // If another morph was mid-flight, start from its current
+                                    // interpolated heights so stacked upgrades never pop.
+                                    let prev_grid = if let Some(active) = self.tile_elev_morph.get(&leaf) {
+                                        if active.grid == cur_grid {
+                                            let raw_t = (now
+                                                .saturating_duration_since(active.started_at)
+                                                .as_secs_f32()
+                                                / DEM_MORPH_DURATION.as_secs_f32())
+                                            .clamp(0.0, 1.0);
+                                            let ease = 1.0 - (1.0 - raw_t).powi(3);
+                                            active
+                                                .prev_grid
+                                                .iter()
+                                                .zip(active.target_grid.iter())
+                                                .map(|(&p, &q)| p + (q - p) * ease)
+                                                .collect()
+                                        } else {
+                                            sample_leaf_elev_grid(
+                                                leaf,
+                                                prev.elev_tile,
+                                                prev.elev.as_deref(),
+                                                cur_grid,
+                                            )
+                                        }
+                                    } else {
+                                        sample_leaf_elev_grid(
+                                            leaf,
+                                            prev.elev_tile,
+                                            prev.elev.as_deref(),
+                                            cur_grid,
+                                        )
+                                    };
+                                    let target_grid = sample_leaf_elev_grid(
+                                        leaf,
+                                        entry.elev_tile,
+                                        entry.elev.as_deref(),
+                                        cur_grid,
+                                    );
+                                    if max_abs_elev_delta_m(&prev_grid, &target_grid)
+                                        > DEM_MORPH_MIN_DELTA_M
+                                    {
+                                        self.tile_elev_morph.insert(
+                                            leaf,
+                                            TileElevMorphState {
+                                                prev_grid,
+                                                target_grid,
+                                                grid: cur_grid,
+                                                target_hash: entry.elev_hash,
+                                                started_at: now,
+                                            },
+                                        );
+                                    } else {
+                                        self.tile_elev_morph.remove(&leaf);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Evaluate active morph if present.
+                        let mut finished = false;
+                        if let Some(morph_state) = self.tile_elev_morph.get(&leaf) {
+                            if morph_state.target_hash != entry.elev_hash
+                                || morph_state.grid != cur_grid
+                            {
+                                finished = true;
+                            } else {
+                                let raw_t = (now
+                                    .saturating_duration_since(morph_state.started_at)
+                                    .as_secs_f32()
+                                    / DEM_MORPH_DURATION.as_secs_f32())
+                                .clamp(0.0, 1.0);
+                                if raw_t >= 1.0 {
+                                    finished = true;
+                                } else {
+                                    let ease = 1.0 - (1.0 - raw_t).powi(3);
+                                    let q_alpha = (ease * DEM_MORPH_QUANT_STEPS).round()
+                                        / DEM_MORPH_QUANT_STEPS;
+                                    let blended = blend_elev_grids(
+                                        &morph_state.prev_grid,
+                                        &morph_state.target_grid,
+                                        cur_grid,
+                                        q_alpha,
+                                    );
+                                    let h = hash_elevation_64(Some(&blended));
+                                    let arc = Arc::new(blended);
+                                    frame_elevs.insert(leaf, (h, Arc::clone(&arc)));
+                                    if let Some(w) = working_elevs.get_mut(&leaf) {
+                                        w.elev_tile = leaf;
+                                        w.elev = Some(arc);
+                                        w.elev_hash = h;
+                                    }
+                                    morphing_leaves.insert(leaf);
+                                }
+                            }
+                        }
+                        if finished {
+                            self.tile_elev_morph.remove(&leaf);
+                        }
+                        if !morphing_leaves.contains(&leaf) {
+                            self.last_leaf_elevs.insert(
+                                leaf,
+                                LastResolvedLeafElev {
+                                    elev_tile: entry.elev_tile,
+                                    elev_hash: entry.elev_hash,
+                                    elev: entry.elev,
+                                    is_exact: entry.is_exact,
+                                    is_synthesized: entry.is_synthesized,
+                                    last_used_frame: self.frame_counter,
+                                },
+                            );
+                        }
+                    }
+
+                    // Keep morphing tiles watertight along shared borders.
+                    if !morphing_leaves.is_empty() {
+                        reconcile_same_level_morph_borders(
+                            &mut working_elevs,
+                            &morphing_leaves,
+                            grid.max(2),
+                        );
+                        for &leaf in &morphing_leaves {
+                            if let Some(w) = working_elevs.get(&leaf) {
+                                if let Some(ref arc) = w.elev {
+                                    frame_elevs.insert(leaf, (w.elev_hash, Arc::clone(arc)));
+                                }
+                            }
+                        }
+                    }
+
+                    // Prune off-screen morph states and bound history map size.
+                    self.tile_elev_morph.retain(|k, _| visible_set.contains(k));
+                    if self.last_leaf_elevs.len() > 512 {
+                        let cutoff = self.frame_counter.saturating_sub(120);
+                        self.last_leaf_elevs
+                            .retain(|k, v| visible_set.contains(k) || v.last_used_frame >= cutoff);
+                    }
+                } else {
+                    self.tile_elev_morph.clear();
+                    if !input.elevation_enabled {
+                        self.last_leaf_elevs.clear();
+                    }
+                }
+
                 let mut emitted_ancestors = HashSet::new();
                 for ((leaf, wrap_x), (leaf_want_night, leaf_elev_enabled)) in
                     leaf_items.into_iter().zip(leaf_flags.into_iter())
@@ -2800,6 +3208,15 @@ impl RetainedTerrainBuilder {
             input.tile_projection,
             patches,
         ));
+        let snap_hash = if input.elevation_enabled {
+            ground_snap_val.content_hash()
+        } else {
+            0
+        };
+        if snap_hash != self.last_elev_content_hash {
+            self.last_elev_content_hash = snap_hash;
+            self.elev_rev = self.elev_rev.wrapping_add(1);
+        }
         if input.elevation_enabled {
             if let Some(ref snap_lock) = self.ground_snapshot {
                 let next_arc = Arc::clone(&ground_snap_val);
@@ -3045,6 +3462,7 @@ impl RetainedTerrainBuilder {
                 dynamic_meshes,
                 geo_mesh_assets,
                 geo_instances,
+                line_batches: Arc::default(),
                 particle_layers: Arc::new(particle_layers),
                 particle_textures: Arc::new(particle_textures),
                 ocean,
@@ -3548,7 +3966,23 @@ impl EarthTileWorker {
                         let (lock, cv) = &*shared_bg;
                         let mut guard = lock.lock().unwrap();
                         while guard.latest_input.is_none() && !guard.shutdown {
-                            guard = cv.wait(guard).unwrap();
+                            if builder.has_active_elev_morphs() {
+                                let (g, wait_res) = cv
+                                    .wait_timeout(guard, Duration::from_millis(16))
+                                    .unwrap();
+                                guard = g;
+                                if wait_res.timed_out()
+                                    && guard.latest_input.is_none()
+                                    && !guard.shutdown
+                                {
+                                    if let Some((seq, ref inp, idle_f)) = guard.last_dispatched {
+                                        guard.latest_input = Some((seq, inp.clone(), idle_f));
+                                        break;
+                                    }
+                                }
+                            } else {
+                                guard = cv.wait(guard).unwrap();
+                            }
                         }
                         if guard.shutdown {
                             return;
@@ -3655,6 +4089,11 @@ impl EarthTileWorker {
     #[inline]
     pub(crate) fn surface_distance_field_enabled(&self) -> bool {
         self.surface_distance_enabled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn coastal_sdf_snapshot(&self) -> Option<Arc<crate::ocean::CoastalSdfSnapshot>> {
+        self.surface_distance_store.snapshot()
     }
 
     #[inline]
@@ -3825,6 +4264,7 @@ impl Drop for EarthTileWorker {
 /// background LOD streaming, seamless ground-proximity 2.5D flattening, and smooth 3D/2D morphs.
 pub struct EarthViewport {
     retained: RetainedScene3D,
+    gpu_ext_state: Arc<RwLock<crate::gpu_extension::EarthGpuFrameState>>,
     worker: EarthTileWorker,
     world: Arc<RwLock<EarthWorld>>,
     input: EarthInput,
@@ -3851,6 +4291,9 @@ pub struct EarthViewport {
     pending_overlay_publish: bool,
     pending_particle_publish: bool,
     pending_ocean_publish: bool,
+    pending_world_publish: bool,
+    user_surface_distance_field_enabled: bool,
+    world_sync_time_s: f64,
     last_camera_pose_sig: u64,
     stopped: Arc<AtomicBool>,
 }
@@ -3971,6 +4414,10 @@ impl EarthViewport {
             false,
         );
         let retained = RetainedScene3D::new(cam_uniforms);
+        let gpu_ext_state = Arc::new(RwLock::new(crate::gpu_extension::EarthGpuFrameState::default()));
+        retained.attach_gpu_extension(Arc::new(Mutex::new(
+            crate::gpu_extension::EarthGpuExtension::new(Arc::clone(&gpu_ext_state)),
+        )));
         if bootstrap_frame_zero {
             let (frame, _) = RetainedTerrainBuilder::build_frame_zero_bootstrap(
                 input,
@@ -3987,10 +4434,14 @@ impl EarthViewport {
             plugins.clone(),
             Arc::clone(&world),
         );
+        if plugins.any_requires_surface_distance_field() {
+            let _ = worker.set_surface_distance_field_enabled(true);
+        }
         worker.request_update(input.clone());
         let initial_pose_sig = Self::camera_pose_signature(input);
         let mut vp = Self {
             retained,
+            gpu_ext_state,
             worker,
             world,
             input: input.clone(),
@@ -4018,13 +4469,92 @@ impl EarthViewport {
             pending_overlay_publish: false,
             pending_particle_publish: false,
             pending_ocean_publish: false,
+            pending_world_publish: false,
+            user_surface_distance_field_enabled: false,
+            world_sync_time_s: 0.0,
             last_camera_pose_sig: initial_pose_sig,
             stopped: Arc::new(AtomicBool::new(false)),
         };
         if input.precipitation.enabled || input.ocean_waves.enabled || input.base_weather.enabled {
             vp.publish_camera_and_particles_and_ocean();
         }
+        vp.sync_gpu_extension_state(None);
         vp
+    }
+
+    /// Updates `EarthViewport`'s camera input and viewport dimensions without triggering an
+    /// immediate retained-scene publish so `step_dynamic_overlays_coalesced` sees the exact
+    /// current frame's camera pose with zero 1-frame lag before a single coalesced publish.
+    pub fn set_camera_input_only(
+        &mut self,
+        camera: &EarthCamera,
+        camera_up_ecef: Option<[f64; 3]>,
+        viewport_w: f64,
+        viewport_h: f64,
+    ) {
+        self.input.camera = *camera;
+        self.input.camera_up_ecef = camera_up_ecef;
+        self.input.viewport.width = viewport_w.max(1.0) as f32;
+        self.input.viewport.height = viewport_h.max(1.0) as f32;
+    }
+
+    fn sync_gpu_extension_state(&self, ws: Option<WeatherSnapshot>) {
+        let ll = self.input.low_level_state();
+        let ocean_plugin_enabled = self
+            .plugins
+            .with_plugin::<OceanWavesPlugin, _>(OceanWavesPlugin::ID, |p| p.is_enabled())
+            .unwrap_or(self.input.ocean_waves.enabled);
+        let ocean_on =
+            self.input.layers.terrain && (self.input.ocean_waves.enabled || ocean_plugin_enabled);
+        let (wind_speed_mps, wind_angle_deg) = if let Some(w) = ws {
+            (w.wind.speed_mps, w.wind.angle_deg)
+        } else {
+            (
+                self.input.ocean_waves.wind_speed_mps,
+                self.input.ocean_waves.wind_angle_deg,
+            )
+        };
+        let sdf_snap = self.worker.coastal_sdf_snapshot();
+        let relief_snap = sdf_snap.as_ref().and_then(|s| s.relief.clone());
+
+        #[cfg(feature = "ships")]
+        let impostor_frame = self
+            .plugins
+            .with_plugin::<crate::ships::ShipsPlugin, _>(crate::ships::ShipsPlugin::ID, |p| {
+                p.impostor_frame()
+            })
+            .unwrap_or_default();
+        #[cfg(not(feature = "ships"))]
+        let impostor_frame = crate::ship_impostors::ShipImpostorFrameInput::default();
+
+        if let Ok(mut g) = self.gpu_ext_state.write() {
+            g.ocean = crate::gpu_ocean::OceanGpuFrameInput {
+                enabled: ocean_on,
+                quality: self.input.quality_preset(),
+                config: self.input.ocean_waves.clone(),
+                wind_speed_mps,
+                wind_angle_deg,
+                sim_time_s: self.world_sync_time_s + self.input.weather.weather_time_s,
+                focus: self.input.camera.focus,
+                flat_blend: ll.local_25d_blend,
+                map_2d_morph: ll.map_2d_morph,
+                projection: self.input.tile_projection,
+                elevation_enabled: self.input.elevation_enabled,
+                coastal_sdf: sdf_snap,
+                coastal_relief: relief_snap.clone(),
+            };
+            g.splashes = crate::gpu_splashes::CliffSplashFrameInput {
+                enabled: ocean_on,
+                elevation_enabled: self.input.elevation_enabled,
+                quality: self.input.quality_preset(),
+                wind_speed_mps,
+                wind_angle_deg,
+                sim_time_s: self.world_sync_time_s + self.input.weather.weather_time_s,
+                map_2d_morph: ll.map_2d_morph,
+                relief: relief_snap,
+            };
+            g.impostors = impostor_frame;
+        }
     }
 
     /// Installs a synchronous Frame-0 root-tile + procedural skybox frame on demand if no terrain
@@ -4049,20 +4579,100 @@ impl EarthViewport {
         &self.plugins
     }
 
+    fn sync_effective_surface_distance_field(&mut self) {
+        let eff = self.user_surface_distance_field_enabled
+            || self.plugins.any_requires_surface_distance_field();
+        let changed = self.worker.set_surface_distance_field_enabled(eff);
+        if changed && eff && !self.stopped.load(Ordering::Relaxed) {
+            let idle_f = self.idle_refinement_factor();
+            self.worker
+                .request_update_with_idle(self.input.clone(), idle_f);
+        }
+    }
+
+    fn sync_world_plugins(&mut self, dt_s: f64, is_dragging: bool) -> bool {
+        if !self
+            .plugins
+            .active_hooks()
+            .intersects(EarthPluginHooks::WORLD_SYNC)
+        {
+            return false;
+        }
+        let surface_field = self.worker.surface_distance_field();
+        let ll = self.input.low_level_state();
+        let altitude_m = self.input.camera.altitude_m();
+        let sim_time_s = self.world_sync_time_s;
+        let Ok(mut world_guard) = self.world.write() else {
+            return false;
+        };
+        let (camera_eye_geo, camera_eye_ecef, camera_forward_ecef, camera_right_ecef, camera_up_ecef) =
+            self.input.camera.eye_pose_ecef(self.camera_up_dvec());
+        let mut ctx = crate::plugins::EarthWorldSyncContext {
+            input: &self.input,
+            low_level: ll,
+            altitude_m,
+            dt_s,
+            sim_time_s,
+            is_dragging,
+            camera_eye_geo,
+            camera_eye_ecef,
+            camera_forward_ecef,
+            camera_right_ecef,
+            camera_up_ecef,
+            surface_field: surface_field.as_ref(),
+            world: &mut world_guard,
+        };
+        self.plugins.run_world_sync(&mut ctx)
+    }
+
+    /// Returns the cumulative simulation clock (in seconds) supplied to `WORLD_SYNC` plugins.
+    #[inline]
+    pub fn world_sync_time_s(&self) -> f64 {
+        self.world_sync_time_s
+    }
+
+    /// Sets the simulation clock (in seconds) supplied to `WORLD_SYNC` plugins.
+    pub fn set_world_sync_time_s(&mut self, sim_time_s: f64) {
+        if sim_time_s.is_finite() {
+            self.world_sync_time_s = sim_time_s;
+        }
+    }
+
     /// Registers (or replaces) a plugin in the live world-rendering pipeline and refreshes the scene.
     pub fn register_plugin<P: EarthPlugin>(&mut self, plugin: P) {
+        let id = plugin.id();
+        if self.plugins.contains(id) {
+            if let Ok(mut world_guard) = self.world.write() {
+                let _ = self.plugins.run_world_cleanup_for(id, &mut world_guard);
+            }
+        }
         self.plugins.register(plugin);
+        self.sync_effective_surface_distance_field();
+        let _ = self.sync_world_plugins(0.0, false);
         self.refresh_after_plugin_change();
     }
 
     /// Inserts a plugin immediately before `target_id` in execution order.
     pub fn insert_plugin_before<P: EarthPlugin>(&mut self, target_id: &str, plugin: P) {
+        let id = plugin.id();
+        if self.plugins.contains(id) {
+            if let Ok(mut world_guard) = self.world.write() {
+                let _ = self.plugins.run_world_cleanup_for(id, &mut world_guard);
+            }
+        }
         self.plugins.insert_before(target_id, plugin);
+        self.sync_effective_surface_distance_field();
+        let _ = self.sync_world_plugins(0.0, false);
         self.refresh_after_plugin_change();
     }
 
     /// Removes a plugin by `id`, returning `true` if one was unplugged.
     pub fn remove_plugin(&mut self, id: &str) -> bool {
+        if self.plugins.contains(id) {
+            if let Ok(mut world_guard) = self.world.write() {
+                let _ = self.plugins.run_world_cleanup_for(id, &mut world_guard);
+            }
+        }
         let removed = self.plugins.remove(id);
         if removed {
             if id == OceanWavesPlugin::ID {
@@ -4070,6 +4680,7 @@ impl EarthViewport {
             } else if id == PrecipitationPlugin::ID {
                 self.input.precipitation.enabled = false;
             }
+            self.sync_effective_surface_distance_field();
             self.refresh_after_plugin_change();
         }
         removed
@@ -4077,11 +4688,15 @@ impl EarthViewport {
 
     /// Removes all currently plugged-in plugins cleanly (`EarthPluginRegistry::empty()` parity).
     pub fn without_default_plugins(&mut self) {
+        if let Ok(mut world_guard) = self.world.write() {
+            let _ = self.plugins.run_world_cleanup_all(&mut world_guard);
+        }
         for (id, _) in self.plugins.list_ids() {
             let _ = self.plugins.remove(id);
         }
         self.input.ocean_waves.enabled = false;
         self.input.precipitation.enabled = false;
+        self.sync_effective_surface_distance_field();
         self.refresh_after_plugin_change();
     }
 
@@ -4089,10 +4704,19 @@ impl EarthViewport {
     pub fn set_plugin_enabled(&mut self, id: &str, enabled: bool) -> bool {
         let updated = self.plugins.set_enabled(id, enabled);
         if updated {
+            if !enabled {
+                if let Ok(mut world_guard) = self.world.write() {
+                    let _ = self.plugins.run_world_cleanup_for(id, &mut world_guard);
+                }
+            }
             if id == OceanWavesPlugin::ID {
                 self.input.ocean_waves.enabled = enabled;
             } else if id == PrecipitationPlugin::ID {
                 self.input.precipitation.enabled = enabled;
+            }
+            self.sync_effective_surface_distance_field();
+            if enabled {
+                let _ = self.sync_world_plugins(0.0, false);
             }
             self.refresh_after_plugin_change();
         }
@@ -4324,6 +4948,7 @@ impl EarthViewport {
 
     fn publish_camera_and_ocean(&mut self) {
         let ws = self.resolve_weather_snapshot();
+        self.sync_gpu_extension_state(ws);
         let cam_u = self.camera_uniforms_with_weather(ws);
         let ocean = self.build_ocean_surface(ws);
         self.retained.update_camera_and_ocean(cam_u, ocean);
@@ -4331,6 +4956,7 @@ impl EarthViewport {
 
     fn publish_camera_and_particles_and_ocean(&mut self) {
         let ws = self.resolve_weather_snapshot();
+        self.sync_gpu_extension_state(ws);
         let cam_u = self.camera_uniforms_with_weather(ws);
         let (p_layers, p_textures) = self.build_particle_layers(ws);
         let ocean = self.build_ocean_surface(ws);
@@ -4340,6 +4966,7 @@ impl EarthViewport {
 
     fn publish_camera_and_overlays(&mut self) {
         let ws = self.resolve_weather_snapshot();
+        self.sync_gpu_extension_state(ws);
         let cam_u = self.camera_uniforms_with_weather(ws);
         let dyn_meshes = self.build_dynamic_overlays();
         let (p_layers, p_textures) = self.build_particle_layers(ws);
@@ -4716,6 +5343,13 @@ impl EarthViewport {
         tick_satellites: bool,
         defer_publish: bool,
     ) -> bool {
+        let clamped_dt = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        self.world_sync_time_s += clamped_dt;
+
         let ll = self.input.low_level_state();
         let ws = self.resolve_weather_snapshot();
         let ground_elevation_m = self.sample_ground_elevation_m(
@@ -4732,11 +5366,25 @@ impl EarthViewport {
             is_dragging: !tick_satellites,
             weather_snapshot: ws,
         };
-        if !self.plugins.any_wants_animation_tick(&ctx) {
+        let has_world_sync = self
+            .plugins
+            .active_hooks()
+            .intersects(EarthPluginHooks::WORLD_SYNC);
+        let wants_tick = self.plugins.any_wants_animation_tick(&ctx);
+        if !wants_tick && !has_world_sync {
             return false;
         }
-        let (other_dirty, particle_dirty, ocean_dirty) =
-            self.plugins.run_tick_detailed(dt_s, &ctx);
+        let (other_dirty, particle_dirty, ocean_dirty) = if wants_tick {
+            self.plugins.run_tick_detailed(dt_s, &ctx)
+        } else {
+            (false, false, false)
+        };
+        let world_dirty = if has_world_sync {
+            self.sync_world_plugins(clamped_dt, !tick_satellites)
+        } else {
+            false
+        };
+        self.sync_gpu_extension_state(ws);
         if defer_publish {
             if other_dirty {
                 self.pending_overlay_publish = true;
@@ -4747,10 +5395,27 @@ impl EarthViewport {
             if ocean_dirty {
                 self.pending_ocean_publish = true;
             }
-            return other_dirty || particle_dirty || ocean_dirty;
+            if world_dirty {
+                self.pending_world_publish = true;
+            }
+            return other_dirty || particle_dirty || ocean_dirty || world_dirty;
         }
         if other_dirty {
             self.publish_camera_and_overlays();
+            true
+        } else if world_dirty && (particle_dirty || ocean_dirty) {
+            let cam_u = self.camera_uniforms_with_weather(ws);
+            let dyn_meshes = self.build_dynamic_overlays();
+            let (assets, instances) = self.compile_world_retained();
+            let (p_layers, p_textures) = self.build_particle_layers(ws);
+            let ocean = self.build_ocean_surface(ws);
+            self.retained
+                .update_camera_and_world_and_particles_and_ocean(
+                    cam_u, dyn_meshes, assets, instances, p_layers, p_textures, ocean,
+                );
+            true
+        } else if world_dirty {
+            self.publish_camera_and_world();
             true
         } else if particle_dirty && ocean_dirty {
             self.publish_camera_and_particles_and_ocean();
@@ -4913,6 +5578,7 @@ impl EarthViewport {
 
     fn publish_camera_and_world(&mut self) {
         let ws = self.resolve_weather_snapshot();
+        self.sync_gpu_extension_state(ws);
         let cam_u = self.camera_uniforms_with_weather(ws);
         let (assets, instances) = self.compile_world_retained();
         self.retained
@@ -4931,11 +5597,14 @@ impl EarthViewport {
         self.input.camera_up_ecef = camera_up_ecef;
         self.input.viewport.width = viewport_w.max(1.0) as f32;
         self.input.viewport.height = viewport_h.max(1.0) as f32;
+        let ws_gpu = self.resolve_weather_snapshot();
+        self.sync_gpu_extension_state(ws_gpu);
         let ll = self.input.low_level_state();
         let flat_t = ll.local_25d_blend.max(ll.map_2d_morph);
         let pending_overlays = std::mem::take(&mut self.pending_overlay_publish);
         let pending_particles = std::mem::take(&mut self.pending_particle_publish);
         let pending_ocean = std::mem::take(&mut self.pending_ocean_publish);
+        let pending_world = std::mem::take(&mut self.pending_world_publish);
         let ocean_hooked = self
             .plugins
             .active_hooks()
@@ -4958,21 +5627,22 @@ impl EarthViewport {
             .read()
             .map(|w| (!w.is_empty(), w.has_pixel_sized_objects()))
             .unwrap_or((false, false));
-        let need_geo_refresh = if has_world {
-            let cur_sig = mesh_morph_signature(self.current_surface_morph());
-            let cur_dist = camera.eye_distance_m();
-            let cur_lon_sector =
-                (crate::geodesy::wrap_longitude(camera.focus.lon_deg) / 30.0).round() as i32;
-            let wrap_sector_changed =
-                Self::is_input_canonical_2d(&self.input) && cur_lon_sector != self.last_geo_lon_sector;
-            cur_sig != self.last_geo_morph_sig
-                || wrap_sector_changed
-                || (has_px_sized
-                    && (cur_dist - self.last_geo_eye_dist_m).abs()
-                        > self.last_geo_eye_dist_m.max(1.0) * 0.025)
-        } else {
-            false
-        };
+        let need_geo_refresh = pending_world
+            || if has_world {
+                let cur_sig = mesh_morph_signature(self.current_surface_morph());
+                let cur_dist = camera.eye_distance_m();
+                let cur_lon_sector =
+                    (crate::geodesy::wrap_longitude(camera.focus.lon_deg) / 30.0).round() as i32;
+                let wrap_sector_changed = Self::is_input_canonical_2d(&self.input)
+                    && cur_lon_sector != self.last_geo_lon_sector;
+                cur_sig != self.last_geo_morph_sig
+                    || wrap_sector_changed
+                    || (has_px_sized
+                        && (cur_dist - self.last_geo_eye_dist_m).abs()
+                            > self.last_geo_eye_dist_m.max(1.0) * 0.025)
+            } else {
+                false
+            };
 
         if pending_overlays || (flat_t - self.last_overlay_flat_t).abs() > 0.015 {
             self.publish_camera_and_overlays();
@@ -5381,12 +6051,8 @@ impl EarthViewport {
     /// Enabling this flag additionally builds the distance field when ocean waves / coastal shoaling
     /// are disabled or in low-altitude `Mode2D` views.
     pub fn set_surface_distance_field_enabled(&mut self, enabled: bool) {
-        let changed = self.worker.set_surface_distance_field_enabled(enabled);
-        if changed && enabled && !self.stopped.load(Ordering::Relaxed) {
-            let idle_f = self.idle_refinement_factor();
-            self.worker
-                .request_update_with_idle(self.input.clone(), idle_f);
-        }
+        self.user_surface_distance_field_enabled = enabled;
+        self.sync_effective_surface_distance_field();
     }
 
     /// Returns whether independent background [`crate::surface_field::SurfaceDistanceField`] building is enabled.
@@ -5687,5 +6353,76 @@ impl EarthViewport {
                 0.0
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod dem_morph_tests {
+    use super::*;
+    use crate::tiles::MemoryTileSource;
+
+    #[test]
+    fn dem_upgrade_morphs_smoothly_over_250ms_and_bumps_elev_rev() {
+        let mut builder = RetainedTerrainBuilder::new();
+        let mut src = MemoryTileSource::new();
+        let mut input = EarthInput::default();
+        input.surface_mode = SurfaceMode::QuadtreeLod;
+        input.elevation_enabled = true;
+        input.camera.focus = Geodetic::new(37.82, -122.50, 0.0);
+        input.camera.eye_offset_m = [0.0, -3_000.0, 4_000.0];
+        input.max_tile_level = 10;
+
+        // Frame 1: no DEMs loaded yet -> flat tiles, no active morphs.
+        let (f1, _) = builder.build_frame(&input, &mut src, 1, true);
+        assert!(!f1.instances.is_empty(), "expected visible tiles");
+        assert!(!builder.has_active_elev_morphs());
+        let rev_flat = builder.elev_revision();
+
+        // Populate a 240 m coastal ridge DEM for every currently visible leaf.
+        let ridge = TileElevation {
+            width: 4,
+            height: 4,
+            heights_m: vec![240.0; 16],
+        };
+        for inst in &f1.instances {
+            src.insert_elevation(
+                TileKey::new(inst.key.level, inst.key.col, inst.key.row),
+                ridge.clone(),
+            );
+        }
+
+        // Frame 2 (t ~= 0 ms): morph starts immediately, intermediate heights, elev_rev bumps.
+        let (_f2, _) = builder.build_frame(&input, &mut src, 2, true);
+        assert!(
+            builder.has_active_elev_morphs(),
+            "expected smooth DEM morph to start on 0 m -> 240 m upgrade"
+        );
+        assert!(
+            !builder.frame_cache_valid_for_fast_path(&input),
+            "fast path must stay disabled while DEM morph is active"
+        );
+        let rev_morphing = builder.elev_revision();
+        assert!(rev_morphing > rev_flat);
+
+        // Wait past the 250 ms morph duration and rebuild: morph settles cleanly to target.
+        std::thread::sleep(Duration::from_millis(265));
+        let (_f3, _) = builder.build_frame(&input, &mut src, 3, true);
+        assert!(
+            !builder.has_active_elev_morphs(),
+            "DEM morph must settle after 250 ms"
+        );
+        let rev_settled = builder.elev_revision();
+        assert!(rev_settled >= rev_morphing);
+        let snap = builder
+            .ground_snapshot
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .clone();
+        assert!(
+            snap.sample_elevation_m(37.82, -122.50) > 200.0,
+            "settled ground snapshot must reflect live 240 m DEM"
+        );
     }
 }

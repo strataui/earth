@@ -374,6 +374,7 @@ pub fn write_file_atomic(target_path: &Path, bytes: &[u8]) -> std::io::Result<()
 }
 
 /// Performs an HTTP GET with redirect support and clean body size bounds.
+#[cfg(feature = "network")]
 pub fn http_get_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<Vec<u8>, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
@@ -400,6 +401,14 @@ pub fn http_get_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<
         buf.extend_from_slice(&chunk[..n]);
     }
     Ok(buf)
+}
+
+/// Offline fallback when compiled without the `network` feature.
+#[cfg(not(feature = "network"))]
+pub fn http_get_bytes(url: &str, _timeout: Duration, _max_bytes: usize) -> Result<Vec<u8>, String> {
+    Err(format!(
+        "GET {url}: network transport disabled (compile strata-earth with the `network` feature)"
+    ))
 }
 
 /// Persistent asset client caching downloaded packs on disk with CDN/Release fallback.

@@ -713,17 +713,25 @@ impl OpenMeteoWeatherProvider {
                         .and_then(|bytes| String::from_utf8(bytes).ok())
                         .and_then(|body| parse_open_meteo_weather_json(&body).ok())
                 } else {
-                    let agent = ureq::AgentBuilder::new()
-                        .timeout_connect(Duration::from_secs(5))
-                        .timeout_read(Duration::from_secs(8))
-                        .build();
-                    agent
-                        .get(&url)
-                        .set("User-Agent", "strata-earth/0.1 (unified-weather)")
-                        .call()
-                        .ok()
-                        .and_then(|resp| resp.into_string().ok())
-                        .and_then(|body| parse_open_meteo_weather_json(&body).ok())
+                    #[cfg(feature = "network")]
+                    {
+                        let agent = ureq::AgentBuilder::new()
+                            .timeout_connect(Duration::from_secs(5))
+                            .timeout_read(Duration::from_secs(8))
+                            .build();
+                        agent
+                            .get(&url)
+                            .set("User-Agent", "strata-earth/0.1 (unified-weather)")
+                            .call()
+                            .ok()
+                            .and_then(|resp| resp.into_string().ok())
+                            .and_then(|body| parse_open_meteo_weather_json(&body).ok())
+                    }
+                    #[cfg(not(feature = "network"))]
+                    {
+                        let _ = &url;
+                        None
+                    }
                 };
                 if let Ok(mut guard) = cache.lock() {
                     if let Some(report) = parsed {

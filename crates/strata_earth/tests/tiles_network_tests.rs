@@ -385,19 +385,21 @@ fn test_end_frame_cancels_stale_queued_tasks_and_prioritizes_center_at_low_alt()
         .with_transport(transport);
 
     let nyc = Geodetic::new(40.7128, -74.0060, 0.0);
-    // Frame 1: occupy all 8 worker threads on gated level-6 tiles so subsequent queued tasks
-    // stay in DynamicFetchQueue long enough to verify cancellation and priority ordering.
+    // Frame 1: occupy every general (non-elevation-lane) worker thread on gated level-6 tiles so
+    // subsequent queued tasks stay in DynamicFetchQueue long enough to verify cancellation and
+    // priority ordering.
+    let general_workers = 8 - strata_earth::ELEVATION_LANE_WORKERS;
     source.begin_frame(nyc, 5_000.0);
-    for x in 0..8 {
+    for x in 0..general_workers as u32 {
         assert!(source.imagery(TileKey::new(6, x, 0)).unwrap().is_none());
     }
     {
         let (lk, cv) = &*entered_gate;
         let mut count = lk.lock().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while *count < 8 {
+        while *count < general_workers {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            assert!(!rem.is_zero(), "expected 8 worker threads to reach gate");
+            assert!(!rem.is_zero(), "expected general worker threads to reach gate");
             let (g, _) = cv.wait_timeout(count, rem).unwrap();
             count = g;
         }
@@ -412,11 +414,11 @@ fn test_end_frame_cancels_stale_queued_tasks_and_prioritizes_center_at_low_alt()
     assert_eq!(source.pending_queue_len(), 4);
 
     // Frame 2 at low altitude (5km) centered on NYC (z=14 tile (4823, 6160)):
-    // drop all 4 z=8 tiles, and enqueue a far (~1.5 deg away) elevation tile + center imagery tile.
+    // drop all 4 z=8 tiles, and enqueue a far (~1.5 deg away) imagery tile + center imagery tile.
     let center_img = TileKey::new(14, 4823, 6160);
-    let far_elev = TileKey::new(14, 4900, 6160);
+    let far_img = TileKey::new(14, 4900, 6160);
     source.begin_frame(nyc, 5_000.0);
-    assert!(source.elevation(far_elev).unwrap().is_none());
+    assert!(source.imagery(far_img).unwrap().is_none());
     assert!(source.imagery(center_img).unwrap().is_none());
     source.end_frame();
 
@@ -462,18 +464,18 @@ fn test_end_frame_cancels_stale_queued_tasks_and_prioritizes_center_at_low_alt()
     );
     assert!(
         urls[0].contains("tile.openstreetmap.org/14/4823/6160.png"),
-        "center imagery must outrank far periphery elevation at 5km altitude, got order: {urls:?}"
+        "center imagery must outrank far periphery imagery at 5km altitude, got order: {urls:?}"
     );
     assert!(
-        urls[1].contains("elev.example.test/14/4900/6160.png"),
-        "expected far elevation second, got order: {urls:?}"
+        urls[1].contains("tile.openstreetmap.org/14/4900/6160.png"),
+        "expected far imagery second, got order: {urls:?}"
     );
 }
 
 #[test]
-fn test_coarse_chunks_and_maps_prioritized_over_fine_and_heightmaps() {
+fn test_elevation_lane_never_stalls_behind_fine_imagery_and_coarse_maps_lead() {
     use std::sync::{Arc, Condvar, Mutex};
-    use strata_earth::{Geodetic, HttpTransport, TileError};
+    use strata_earth::{Geodetic, HttpTransport, TileError, ELEVATION_LANE_WORKERS};
 
     struct GatedOrderTransport {
         gate_one: Arc<(Mutex<bool>, Condvar)>,
@@ -485,7 +487,7 @@ fn test_coarse_chunks_and_maps_prioritized_over_fine_and_heightmaps() {
 
     impl HttpTransport for GatedOrderTransport {
         fn fetch(&self, url: &str) -> Result<Vec<u8>, TileError> {
-            if url.contains("/5/") {
+            if url.contains("tile.openstreetmap.org/5/") {
                 {
                     let (lk, cv) = &*self.entered_gate;
                     let mut count = lk.lock().unwrap();
@@ -525,16 +527,18 @@ fn test_coarse_chunks_and_maps_prioritized_over_fine_and_heightmaps() {
             png_bytes,
         });
 
+    // Saturate every general (non-reserved) worker with slow imagery fetches.
+    let general_workers = 8 - ELEVATION_LANE_WORKERS;
     let nyc = Geodetic::new(40.7128, -74.0060, 0.0);
     source.begin_frame(nyc, 10_000.0);
-    for x in 0..8 {
+    for x in 0..general_workers as u32 {
         assert!(source.imagery(TileKey::new(5, x, 0)).unwrap().is_none());
     }
     {
         let (lk, cv) = &*entered_gate;
         let mut count = lk.lock().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while *count < 8 {
+        while *count < general_workers {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
             assert!(!rem.is_zero());
             let (g, _) = cv.wait_timeout(count, rem).unwrap();
@@ -543,61 +547,94 @@ fn test_coarse_chunks_and_maps_prioritized_over_fine_and_heightmaps() {
     }
     source.end_frame();
 
-    // Same center spot (NYC): enqueue heightmap FIRST, fine periphery map SECOND, fine center map THIRD,
-    // and coarse z=8 parent chunk LAST. Queue priority order must be:
-    // 1. Coarse z=8 big chunk map
-    // 2. Fine z=14 center map
-    // 3. Fine z=14 periphery map
-    // 4. Coarse z=8 center heightmap
+    // Imagery is queued first (fine periphery, fine centre, coarse chunk), then heightmaps.
     let center_14 = TileKey::new(14, 4823, 6160);
     let far_14 = TileKey::new(14, 4860, 6160);
     let big_8 = TileKey::new(8, 75, 96);
-    let big_elev_8 = TileKey::new(8, 75, 96);
 
     source.begin_frame(nyc, 10_000.0);
-    assert!(source.elevation(big_elev_8).unwrap().is_none());
     assert!(source.imagery(far_14).unwrap().is_none());
     assert!(source.imagery(center_14).unwrap().is_none());
     assert!(source.imagery(big_8).unwrap().is_none());
+    assert!(source.elevation(center_14).unwrap().is_none());
     source.end_frame();
 
+    // The reserved elevation lane serves heightmaps (leaf + coarse ancestors) immediately even
+    // though every general worker is stuck, and no imagery has been dispatched yet.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let urls = requested.lock().unwrap().clone();
+        let has_leaf = urls.iter().any(|u| u.contains("elev.example.test/14/4823/6160"));
+        let has_z12 = urls.iter().any(|u| u.contains("elev.example.test/12/1205/1540"));
+        let has_z8 = urls.iter().any(|u| u.contains("elev.example.test/8/75/96"));
+        if has_leaf && has_z12 && has_z8 {
+            assert!(
+                urls.iter().all(|u| u.contains("elev.example.test")),
+                "no imagery may run while the general workers are saturated: {urls:?}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "elevation lane starved behind imagery: {urls:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Release one general worker: it drains imagery in priority order (coarse first, then
+    // fine by distance to the focus).
     {
         let (lk, cv) = &*gate_one;
         *lk.lock().unwrap() = true;
         cv.notify_all();
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if requested.lock().unwrap().len() >= 4 {
-            break;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let imagery_urls = loop {
+        let imagery: Vec<String> = requested
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u.contains("tile.openstreetmap.org"))
+            .cloned()
+            .collect();
+        if imagery.len() >= 3 {
+            break imagery;
         }
-        assert!(std::time::Instant::now() < deadline);
+        assert!(std::time::Instant::now() < deadline, "imagery never drained");
         std::thread::sleep(Duration::from_millis(10));
-    }
+    };
     {
         let (lk, cv) = &*gate_rest;
         *lk.lock().unwrap() = true;
         cv.notify_all();
     }
 
-    let urls = requested.lock().unwrap().clone();
-    assert_eq!(urls.len(), 4);
     assert!(
-        urls[0].contains("tile.openstreetmap.org/8/75/96.png"),
-        "expected big z=8 imagery chunk first, got: {urls:?}"
+        imagery_urls[0].contains("tile.openstreetmap.org/8/75/96.png"),
+        "expected coarse z=8 imagery first, got: {imagery_urls:?}"
     );
     assert!(
-        urls[1].contains("tile.openstreetmap.org/14/4823/6160.png"),
-        "expected center z=14 imagery second, got: {urls:?}"
+        imagery_urls[1].contains("tile.openstreetmap.org/14/4823/6160.png"),
+        "expected centre z=14 imagery second, got: {imagery_urls:?}"
     );
     assert!(
-        urls[2].contains("tile.openstreetmap.org/14/4860/6160.png"),
-        "expected periphery z=14 imagery third, got: {urls:?}"
+        imagery_urls[2].contains("tile.openstreetmap.org/14/4860/6160.png"),
+        "expected periphery z=14 imagery third, got: {imagery_urls:?}"
     );
-    assert!(
-        urls[3].contains("elev.example.test/8/75/96.png"),
-        "expected heightmap last behind maps, got: {urls:?}"
-    );
+}
+
+#[test]
+fn test_fetch_kind_weights_are_elevation_first() {
+    use strata_earth::fetch_kind_weight;
+    let coarse_dem = fetch_kind_weight(true, false, 8);
+    let coarse_img = fetch_kind_weight(false, false, 8);
+    let fine_dem = fetch_kind_weight(true, false, 13);
+    let fine_img = fetch_kind_weight(false, false, 14);
+    let night = fetch_kind_weight(false, true, 6);
+    assert!(coarse_dem > coarse_img);
+    assert!(coarse_img > fine_dem);
+    assert!(fine_dem > fine_img, "fine DEM must lead fine imagery");
+    assert!(fine_img > night);
 }
 
 #[test]

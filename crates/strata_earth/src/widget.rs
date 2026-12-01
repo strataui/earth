@@ -234,6 +234,16 @@ impl EarthViewState {
 
     /// Synchronizes `viewport` camera uniforms and worker LOD target from `orbit` with strict
     /// terrain elevation collision clamping.
+    fn sync_camera_input_only(&mut self) {
+        let is_2d = self.viewport.view_mode() == EarthViewMode::Mode2D;
+        let vw = self.orbit.viewport_w;
+        let vh = self.orbit.viewport_h;
+        let (cam, up_opt) = self
+            .orbit
+            .to_camera_and_up_clamped(is_2d, |lat, lon| self.viewport.sample_ground_elevation_m(lat, lon));
+        self.viewport.set_camera_input_only(&cam, up_opt, vw, vh);
+    }
+
     pub fn sync_camera(&mut self) {
         self.camera_sync_pending = false;
         self.last_camera_sync = Some(Instant::now());
@@ -522,6 +532,12 @@ impl EarthViewState {
 
         let camera_moving =
             host_loc_dirty || self.camera_sync_pending || orbit_dirty || trans_dirty;
+        // Apply current frame's camera pose BEFORE dynamic plugins (`ShipsPlugin`, `OceanWavesPlugin`,
+        // `EarthGpuExtension`) step, eliminating 1-frame camera lag while preserving a single
+        // coalesced retained-scene publication inside `sync_camera()`.
+        if camera_moving {
+            self.sync_camera_input_only();
+        }
         let overlay_tick_dirty = self.viewport.step_dynamic_overlays_coalesced(
             dt_s,
             !self.orbit.is_dragging(),
@@ -1155,6 +1171,12 @@ impl EarthView {
     // Plugin & Camera Control APIs
     // -------------------------------------------------------------------------
 
+    /// Returns a cheaply cloneable handle to the live [`EarthPluginRegistry`].
+    #[inline]
+    pub fn plugins(&self) -> EarthPluginRegistry {
+        self.state.borrow().viewport.plugins().clone()
+    }
+
     /// Registers (or replaces) a world-pipeline [`EarthPlugin`] on this component.
     pub fn register_plugin<P: EarthPlugin>(&self, plugin: P) {
         self.state.borrow_mut().viewport.register_plugin(plugin);
@@ -1167,10 +1189,12 @@ impl EarthView {
 
     /// Enables or disables a world-pipeline plugin by `id`.
     pub fn set_plugin_enabled(&self, id: &str, enabled: bool) -> bool {
-        self.state
-            .borrow_mut()
-            .viewport
-            .set_plugin_enabled(id, enabled)
+        let mut st = self.state.borrow_mut();
+        let updated = st.viewport.set_plugin_enabled(id, enabled);
+        if updated {
+            st.notify_ui_changed();
+        }
+        updated
     }
 
     #[inline]

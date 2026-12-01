@@ -646,10 +646,10 @@ fn ocean_pan_zoom_determinism_and_mountain_close_ground_near_plane_clamping() {
         "world_origin_merc_m must encode global Mercator metres for invariant wave phase"
     );
     assert!(oc0.east_scale > 0.85 && oc0.east_scale < 1.0);
-    assert_eq!(oc0.sdf_half_span_m, 2_048.0);
+    assert_eq!(oc0.sdf_half_span_m, 1_024.0);
     if let Some(ref sdf) = oc0.coastal_sdf {
-        assert_eq!(sdf.width, 128);
-        assert_eq!(sdf.height, 128);
+        assert_eq!(sdf.width, 256);
+        assert_eq!(sdf.height, 256);
     }
 
     // Zooming from 130m -> 600m keeps exact same 2048m SDF tier without re-rasterizing or resizing
@@ -658,7 +658,7 @@ fn ocean_pan_zoom_determinism_and_mountain_close_ground_near_plane_clamping() {
     vp.update_camera(&cam600, 1280.0, 720.0);
     let f1 = vp.retained_scene().snapshot_terrain().expect("600m coastal ocean");
     let oc1 = f1.ocean.as_ref().expect("ocean at 600m");
-    assert_eq!(oc1.sdf_half_span_m, 2_048.0);
+    assert_eq!(oc1.sdf_half_span_m, 1_024.0);
 
     // 2. Oblique mountain close-up at 2500m elevation must keep near plane tight (<= 3.0m)
     let mut ctrl = strata_earth::EarthOrbitController::new();

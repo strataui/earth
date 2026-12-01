@@ -13,9 +13,142 @@ use strata_earth::{
     AtmosphereSample, BaseWeatherConfig, Color, EarthDefaultTileSource, EarthGeometry, EarthInput,
     EarthMaterial, EarthObject, EarthOrbitController, EarthQualityPreset, EarthView, EarthViewMode,
     GeoPosition, LocalAtmosphereConfig, LocalFrame, OceanWavesConfig, PrecipitationConfig,
-    PrecipitationMode, SpaceEnvironmentConfig, SunDirectionMode, TileProviderPreset, WeatherConfig,
-    WeatherSnapshot, WindVector, LOCAL_TRANSITION_RANGE_M,
+    PrecipitationMode, ShipModelAsset, ShipModelQuality, ShipsConfig, ShipsPlugin,
+    SpaceEnvironmentConfig, SunDirectionMode, TileProviderPreset, WeatherConfig, WeatherSnapshot,
+    WindVector, LOCAL_TRANSITION_RANGE_M,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShipsHudMode {
+    High,
+    Low,
+    Off,
+}
+
+impl ShipsHudMode {
+    fn next(self) -> Self {
+        match self {
+            Self::High => Self::Low,
+            Self::Low => Self::Off,
+            Self::Off => Self::High,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::High => "Ships: High",
+            Self::Low => "Ships: Low",
+            Self::Off => "Ships: Off",
+        }
+    }
+}
+
+fn build_example_ship_models() -> Vec<ShipModelAsset> {
+    vec![
+        ShipModelAsset::coastal_preset(
+            "sailboat",
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ships/high/sailboat.glb"
+            ))
+            .as_slice(),
+        )
+        .with_low_res_glb_bytes(
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ships/low/sailboat.glb"
+            ))
+            .as_slice(),
+        )
+        .with_target_length_m(16.0)
+        .with_waterline_y_norm(0.141)
+        .with_speed_range_mps(1.1, 1.9)
+        .with_land_fade_band(250.0, 450.0)
+        .with_spawn_weight(1.4),
+        ShipModelAsset::coastal_preset(
+            "yacht",
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ships/high/yacht.glb"
+            ))
+            .as_slice(),
+        )
+        .with_low_res_glb_bytes(
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ships/low/yacht.glb"
+            ))
+            .as_slice(),
+        )
+        .with_target_length_m(40.0)
+        .with_waterline_y_norm(0.065)
+        .with_speed_range_mps(1.4, 2.3)
+        .with_land_fade_band(280.0, 480.0)
+        .with_spawn_weight(1.1),
+        ShipModelAsset::coastal_preset(
+            "yacht_i",
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ships/high/yacht_i.glb"
+            ))
+            .as_slice(),
+        )
+        .with_low_res_glb_bytes(
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ships/low/yacht_i.glb"
+            ))
+            .as_slice(),
+        )
+        .with_target_length_m(22.0)
+        .with_waterline_y_norm(0.022)
+        .with_speed_range_mps(1.6, 2.6)
+        .with_land_fade_band(300.0, 520.0)
+        .with_spawn_weight(0.9),
+        ShipModelAsset::open_sea_preset(
+            "cargo_ship",
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ships/high/cargo_ship.glb"
+            ))
+            .as_slice(),
+        )
+        .with_low_res_glb_bytes(
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ships/low/cargo_ship.glb"
+            ))
+            .as_slice(),
+        )
+        .with_target_length_m(127.0)
+        .with_waterline_y_norm(0.049)
+        .with_speed_range_mps(2.0, 3.1)
+        .with_land_fade_band(900.0, 1_700.0)
+        .with_max_global_land_mask(0.25)
+        .with_spawn_weight(1.2),
+        ShipModelAsset::open_sea_preset(
+            "container_ship",
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ships/high/container_ship.glb"
+            ))
+            .as_slice(),
+        )
+        .with_low_res_glb_bytes(
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ships/low/container_ship.glb"
+            ))
+            .as_slice(),
+        )
+        .with_target_length_m(260.0)
+        .with_waterline_y_norm(0.036)
+        .with_speed_range_mps(2.2, 3.5)
+        .with_land_fade_band(1_400.0, 2_200.0)
+        .with_max_global_land_mask(0.25)
+        .with_spawn_weight(1.0),
+    ]
+}
 
 fn resolve_initial_quality_preset() -> EarthQualityPreset {
     std::env::var("STRATA_EARTH_QUALITY")
@@ -516,6 +649,56 @@ fn main() -> Result<(), String> {
                     .with_shoaling_range_m(380.0)
                     .with_strength(1.25);
             }
+            "cliffs" => {
+                // Marin Headlands / Point Bonita steep Pacific sea cliffs: showcases elevation-first
+                // heightmaps, FFT ocean swells, cliff-base whitewater boil, and GPU cliff splash plumes!
+                orbit.jump_to(37.8260, -122.5250, 950.0, 52.0, 72.0);
+                initial_sun_mode = SunDemoMode::GoldenSunset;
+                apply_sun_demo_mode(
+                    initial_sun_mode,
+                    1_735_689_600.0,
+                    37.8260,
+                    -122.5250,
+                    52.0,
+                    &mut input.space,
+                );
+                initial_wind_preset = WindPreset::FreshSW;
+                initial_ocean_preset = OceanPreset::CoastalSurf;
+                input.elevation_enabled = true;
+                input.base_weather = BaseWeatherConfig::default()
+                    .enabled()
+                    .with_wind(15.0, 245.0)
+                    .with_cloud_cover(0.18);
+                input.ocean_waves = OceanWavesConfig::enabled()
+                    .with_wind(15.0, 245.0)
+                    .with_coastal_shoaling(true)
+                    .with_shoaling_range_m(420.0)
+                    .with_strength(1.30);
+            }
+            "ships" => {
+                // San Francisco Bay / Golden Gate Pacific approach: showcases both coastal
+                // sailboats/yachts and offshore open-sea cargo & container ships over coastal ocean waves!
+                orbit.jump_to(37.7950, -122.5850, 3_800.0, 70.0, 64.0);
+                initial_sun_mode = SunDemoMode::LocalNoon;
+                apply_sun_demo_mode(
+                    initial_sun_mode,
+                    1_735_689_600.0,
+                    37.7950,
+                    -122.5850,
+                    70.0,
+                    &mut input.space,
+                );
+                initial_ocean_preset = OceanPreset::CoastalSurf;
+                input.base_weather = BaseWeatherConfig::default()
+                    .enabled()
+                    .with_wind(10.0, 260.0)
+                    .with_cloud_cover(0.14);
+                input.ocean_waves = OceanWavesConfig::enabled()
+                    .with_wind(10.0, 260.0)
+                    .with_coastal_shoaling(true)
+                    .with_shoaling_range_m(420.0)
+                    .with_strength(1.0);
+            }
             _ => {}
         }
         let (cam, up) = orbit.to_camera_and_up(false, 0.0);
@@ -523,7 +706,9 @@ fn main() -> Result<(), String> {
         input.camera_up_ecef = up;
     }
 
-    let earth = EarthView::with_orbit(&input, Box::new(source), orbit);
+    let earth = EarthView::with_orbit(&input, Box::new(source), orbit).with_plugin(
+        ShipsPlugin::new(build_example_ship_models(), ShipsConfig::default()),
+    );
     if std::env::var_os("STRATA_EARTH_CENTER_ON_HOST").is_some()
         && std::env::var_os("STRATA_EARTH_DEMO_PRESET").is_none()
     {
@@ -571,6 +756,7 @@ fn main() -> Result<(), String> {
     let temp_preset = Rc::new(RefCell::new(initial_temp_preset));
     let wind_preset = Rc::new(RefCell::new(initial_wind_preset));
     let ocean_preset = Rc::new(RefCell::new(initial_ocean_preset));
+    let ships_mode = Rc::new(RefCell::new(ShipsHudMode::High));
     let fps_readout = Rc::new(RefCell::new((60u32, 16.7f64)));
     let atmo_readout: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let fly_target_idx = Rc::new(RefCell::new(0usize));
@@ -591,6 +777,7 @@ fn main() -> Result<(), String> {
     let temp_for_view = Rc::clone(&temp_preset);
     let wind_for_view = Rc::clone(&wind_preset);
     let ocean_for_view = Rc::clone(&ocean_preset);
+    let ships_for_view = Rc::clone(&ships_mode);
     let fps_for_view = Rc::clone(&fps_readout);
     let atmo_for_view = Rc::clone(&atmo_readout);
     let fly_idx_for_view = Rc::clone(&fly_target_idx);
@@ -1049,6 +1236,39 @@ fn main() -> Result<(), String> {
             },
         );
 
+        let cur_ships_mode = *ships_for_view.borrow();
+        let e_ships = earth_for_view.clone();
+        let sm_btn = Rc::clone(&ships_for_view);
+        let btn_ships = control_btn(
+            cur_ships_mode.label().to_string(),
+            cur_ships_mode != ShipsHudMode::Off,
+            move |_| {
+                let next = sm_btn.borrow().next();
+                *sm_btn.borrow_mut() = next;
+                match next {
+                    ShipsHudMode::High => {
+                        let _ = e_ships
+                            .plugins()
+                            .with_plugin_mut::<ShipsPlugin, _>(ShipsPlugin::ID, |p| {
+                                p.set_quality(ShipModelQuality::High);
+                            });
+                        e_ships.set_plugin_enabled(ShipsPlugin::ID, true);
+                    }
+                    ShipsHudMode::Low => {
+                        let _ = e_ships
+                            .plugins()
+                            .with_plugin_mut::<ShipsPlugin, _>(ShipsPlugin::ID, |p| {
+                                p.set_quality(ShipModelQuality::Low);
+                            });
+                        e_ships.set_plugin_enabled(ShipsPlugin::ID, true);
+                    }
+                    ShipsHudMode::Off => {
+                        e_ships.set_plugin_enabled(ShipsPlugin::ID, false);
+                    }
+                }
+            },
+        );
+
         let e_idle = earth_for_view.clone();
         let btn_idle_hires = control_btn(
             if idle_hi_res_on {
@@ -1115,6 +1335,7 @@ fn main() -> Result<(), String> {
                     {btn_shadows}
                     {btn_sun_mode}
                     {btn_ocean}
+                    {btn_ships}
                     {btn_precip}
                     {btn_temp}
                     {btn_wind}
@@ -1460,5 +1681,45 @@ mod tests {
         assert_eq!(snapped, EarthQualityPreset::Low);
         earth.set_quality_preset(snapped);
         assert_eq!(earth.quality_preset(), EarthQualityPreset::Low);
+    }
+
+    #[test]
+    fn example_ships_plugin_high_low_toggle_and_model_names_work() {
+        use super::{build_example_ship_models, ShipsHudMode};
+        use strata_earth::{ShipModelQuality, ShipsConfig, ShipsPlugin};
+
+        let models = build_example_ship_models();
+        let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["sailboat", "yacht", "yacht_i", "cargo_ship", "container_ship"]
+        );
+        assert!(models.iter().all(|m| m.has_distinct_low_res()));
+
+        assert_eq!(ShipsHudMode::High.next(), ShipsHudMode::Low);
+        assert_eq!(ShipsHudMode::Low.next(), ShipsHudMode::Off);
+        assert_eq!(ShipsHudMode::Off.next(), ShipsHudMode::High);
+
+        let input = EarthInput::globe();
+        let earth = EarthView::new(&input, Box::new(EarthDefaultTileSource::offline_basemap()))
+            .with_plugin(ShipsPlugin::new(models, ShipsConfig::default()));
+        assert_eq!(earth.is_plugin_enabled(ShipsPlugin::ID), Some(true));
+        let q = earth
+            .plugins()
+            .with_plugin::<ShipsPlugin, _>(ShipsPlugin::ID, |p| p.quality());
+        assert_eq!(q, Some(ShipModelQuality::High));
+
+        let _ = earth
+            .plugins()
+            .with_plugin_mut::<ShipsPlugin, _>(ShipsPlugin::ID, |p| {
+                p.set_quality(ShipModelQuality::Low);
+            });
+        let q2 = earth
+            .plugins()
+            .with_plugin::<ShipsPlugin, _>(ShipsPlugin::ID, |p| p.quality());
+        assert_eq!(q2, Some(ShipModelQuality::Low));
+
+        assert!(earth.set_plugin_enabled(ShipsPlugin::ID, false));
+        assert_eq!(earth.is_plugin_enabled(ShipsPlugin::ID), Some(false));
     }
 }
