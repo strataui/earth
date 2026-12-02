@@ -20,6 +20,7 @@ use strata_render::gpu_ext::GpuExtensionFrameCtx;
 use strata_render::wgpu;
 
 use crate::geodesy::{geodetic_to_ecef, Geodetic, LocalFrame};
+use crate::gpu_extension::DeviceResourceCache;
 use crate::ocean::{CoastalReliefSnapshot, MAX_CLIFF_SPLASH_EMITTERS};
 use crate::scene::EarthQualityPreset;
 
@@ -524,7 +525,86 @@ struct SplashPoolResources {
 }
 
 /// GPU-compute coastal cliff-splash particle simulator + single-draw indirect billboard pass.
+///
+/// All `wgpu` buffers, textures, bind groups, and pipelines are partitioned by
+/// [`strata_render::GpuDeviceKey`] so multi-device rendering (main swapchain + offscreen
+/// screenshots, PDF export, or secondary windows) never mixes cross-device handles.
 pub struct GpuCliffSplashPass {
+    devices: DeviceResourceCache<CliffSplashDeviceState>,
+    last_active_emitter_count: u32,
+}
+
+impl Default for GpuCliffSplashPass {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuCliffSplashPass {
+    pub fn new() -> Self {
+        Self {
+            devices: DeviceResourceCache::new(),
+            last_active_emitter_count: 0,
+        }
+    }
+
+    #[inline]
+    pub fn active_emitter_count(&self) -> u32 {
+        self.last_active_emitter_count
+    }
+
+    /// Number of currently cached per-device GPU resource sets.
+    #[inline]
+    pub fn cached_device_count(&self) -> usize {
+        self.devices.len()
+    }
+
+    /// Simulates active cliff splash particles in compute (0.00 ms early-out when 0 emitters).
+    pub fn encode_compute(
+        &mut self,
+        ctx: &GpuExtensionFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &CliffSplashFrameInput,
+    ) {
+        let active = input.relief.as_ref().is_some_and(|r| {
+            input.enabled
+                && input.elevation_enabled
+                && input.map_2d_morph < 0.25
+                && !r.cliff_emitters.is_empty()
+        });
+        if !active {
+            if let Some(dev) = self.devices.get_mut(&ctx.device_key) {
+                dev.active_emitter_count = 0;
+            }
+            self.last_active_emitter_count = 0;
+            return;
+        }
+        let dev = self
+            .devices
+            .get_or_insert_with(&ctx.device_key, CliffSplashDeviceState::new);
+        dev.encode_compute(ctx, encoder, input);
+        self.last_active_emitter_count = dev.active_emitter_count;
+    }
+
+    /// Draws all live cliff splash plumes in a single `draw_indirect` call inside `render_transparent`.
+    pub fn render_transparent(
+        &mut self,
+        ctx: &GpuExtensionFrameCtx<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+        input: &CliffSplashFrameInput,
+    ) {
+        if !input.enabled || !input.elevation_enabled || input.map_2d_morph >= 0.25 {
+            self.devices.prune_dead();
+            return;
+        }
+        let Some(dev) = self.devices.get_mut(&ctx.device_key) else {
+            return;
+        };
+        dev.render_transparent(ctx, pass, input);
+    }
+}
+
+struct CliffSplashDeviceState {
     compute_bgl: Option<wgpu::BindGroupLayout>,
     reset_pipeline: Option<wgpu::ComputePipeline>,
     sim_pipeline: Option<wgpu::ComputePipeline>,
@@ -546,14 +626,8 @@ pub struct GpuCliffSplashPass {
     render_uniform_bytes: Vec<u8>,
 }
 
-impl Default for GpuCliffSplashPass {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GpuCliffSplashPass {
-    pub fn new() -> Self {
+impl CliffSplashDeviceState {
+    fn new() -> Self {
         Self {
             compute_bgl: None,
             reset_pipeline: None,
@@ -573,11 +647,6 @@ impl GpuCliffSplashPass {
             need_particle_reset: true,
             render_uniform_bytes: Vec::with_capacity(288),
         }
-    }
-
-    #[inline]
-    pub fn active_emitter_count(&self) -> u32 {
-        self.active_emitter_count
     }
 
     fn ensure_pipelines(

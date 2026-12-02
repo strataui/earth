@@ -1134,19 +1134,37 @@ impl EarthOrbitController {
         is_2d: bool,
         ground_sampler: impl Fn(f64, f64) -> f64,
     ) -> bool {
+        self.step_damping_detailed(dt_s, is_2d, ground_sampler).0
+    }
+
+    /// Advances smooth damping and passive ground-height easing, returning
+    /// `(camera_dirty, motion_active)`.
+    ///
+    /// `motion_active` is `true` only when real camera motion (orbital transit, inertia, zoom
+    /// easing, pitch/heading transition, or terrain collision clamp) occurred — passive
+    /// `focus_ground_m` settling when finer DEM tiles stream in while stationary sets
+    /// `camera_dirty = true` without falsely flagging active user motion.
+    pub(crate) fn step_damping_detailed(
+        &mut self,
+        dt_s: f64,
+        is_2d: bool,
+        ground_sampler: impl Fn(f64, f64) -> f64,
+    ) -> (bool, bool) {
         let dt = dt_s.clamp(0.0, 0.1);
         if dt <= 0.0 {
-            return false;
+            return (false, false);
         }
         self.is_2d_hint = is_2d;
         let mut changed = false;
+        let mut motion_active = false;
 
         let transit_active = self.step_orbital_transit(dt, is_2d);
         if transit_active {
             changed = true;
+            motion_active = true;
         }
 
-        // 1. Update smoothed terrain height under focus point
+        // 1. Update smoothed terrain height under focus point (passive ground settling).
         let sampled_focus_ground = if is_2d {
             0.0
         } else {
@@ -1187,6 +1205,7 @@ impl EarthOrbitController {
                     self.spin_vel_rad_s = 0.0;
                 }
                 changed = true;
+                motion_active = true;
             } else {
                 self.spin_vel_rad_s = 0.0;
             }
@@ -1224,6 +1243,7 @@ impl EarthOrbitController {
                 }
                 self.sync_dirs_from_geo();
                 changed = true;
+                motion_active = true;
             } else {
                 self.pan_vel_gc_deg_s = (0.0, 0.0);
             }
@@ -1247,6 +1267,7 @@ impl EarthOrbitController {
                 }
                 self.sync_dirs_from_geo();
                 changed = true;
+                motion_active = true;
             } else if !is_2d {
                 self.orbit_vel_deg_s = (0.0, 0.0);
             }
@@ -1267,10 +1288,12 @@ impl EarthOrbitController {
             }
             self.range_m = new_range;
             changed = true;
+            motion_active = true;
         } else {
             if (self.range_m - self.target_range_m).abs() > 1e-6 {
                 self.range_m = self.target_range_m.clamp(MIN_RANGE_M, MAX_RANGE_M);
                 changed = true;
+                motion_active = true;
             }
             self.zoom_cursor_px = None;
         }
@@ -1296,6 +1319,7 @@ impl EarthOrbitController {
                 }
                 self.sync_dirs_from_geo();
                 changed = true;
+                motion_active = true;
             }
             if self.range_m >= FULL_3D_PITCH_CUTOFF_M && !matches!(self.drag_action, Some(DragAction::OrbitTilt)) {
                 let dh = shortest_angle_delta_deg(self.heading_deg, 0.0);
@@ -1308,11 +1332,13 @@ impl EarthOrbitController {
                     }
                     self.sync_dirs_from_geo();
                     changed = true;
+                    motion_active = true;
                 } else if self.heading_deg.abs() > 1e-9 {
                     self.heading_deg = 0.0;
                     self.orbit_vel_deg_s.0 = 0.0;
                     self.sync_dirs_from_geo();
                     changed = true;
+                    motion_active = true;
                 }
             }
             if !matches!(self.drag_action, Some(DragAction::OrbitTilt)) {
@@ -1327,12 +1353,13 @@ impl EarthOrbitController {
                         self.orbit_vel_deg_s.1 = 0.0;
                         self.sync_dirs_from_geo();
                         changed = true;
+                        motion_active = true;
                     }
                 }
             }
         }
 
-        changed
+        (changed, motion_active)
     }
 
     fn apply_cursor_zoom_anchor(

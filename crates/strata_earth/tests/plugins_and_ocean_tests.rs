@@ -674,4 +674,325 @@ fn ocean_pan_zoom_determinism_and_mountain_close_ground_near_plane_clamping() {
     );
 }
 
+#[test]
+fn gpu_ocean_never_overdraws_coastal_land_beyond_sdf_and_respects_ocean_off() {
+    use strata_earth::{TileElevation, TileError, TileImage, TileKey, TileSource};
+    use strata_render::scene3d::Scene3D;
+    use strata_render::Wgpu3DRenderer;
+
+    struct SplitLandSeaSource;
+    impl TileSource for SplitLandSeaSource {
+        fn imagery(&mut self, _key: TileKey) -> Result<Option<TileImage>, TileError> {
+            let w = 16u32;
+            let h = 16u32;
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    if (x / 4) % 2 == 0 {
+                        // Warm coastal/island sand & soil (R >> B)
+                        px[i] = 168;
+                        px[i + 1] = 126;
+                        px[i + 2] = 82;
+                        px[i + 3] = 255;
+                    } else {
+                        // Deep pelagic ocean blue (B >> R)
+                        px[i] = 18;
+                        px[i + 1] = 52;
+                        px[i + 2] = 122;
+                        px[i + 3] = 255;
+                    }
+                }
+            }
+            Ok(Some(TileImage {
+                width: w,
+                height: h,
+                pixels: px,
+            }))
+        }
+
+        fn elevation(&mut self, _key: TileKey) -> Result<Option<TileElevation>, TileError> {
+            Ok(None)
+        }
+    }
+
+    let Ok(mut renderer) = Wgpu3DRenderer::new_headless_rgba8() else {
+        return;
+    };
+
+    // Mid-Pacific location (coarse 39 km/px land_mask == 0.0) with NO coastal SDF and NO elevation:
+    // proves full-horizon `terrain_water_mask_view` protects flat land/islands outside SDF bounds!
+    let mut input = input_at(20.0, -150.0, 2_500.0);
+    input.viewport.width = 128.0;
+    input.viewport.height = 128.0;
+    input.elevation_enabled = false;
+    input.daylight = 0.0;
+    input.ocean_waves = OceanWavesConfig::default();
+
+    let mut vp = EarthViewport::new(&input, Box::new(SplitLandSeaSource));
+    vp.sync_now();
+
+    let scene = Scene3D::new().with_retained_handle(vp.retained_scene());
+    // 1. Render baseline with Ocean: Off
+    let px_ocean_off = renderer
+        .render_offscreen(&scene, 128, 128, true, true)
+        .expect("GPU render with ocean OFF");
+
+    // 2. Enable Ocean: On (no coastal SDF) and render 2 frames so FFT compute initializes & draws
+    vp.set_ocean_waves_config(OceanWavesConfig::enabled().with_coastal_shoaling(false));
+    let _ = renderer.render_offscreen(&scene, 128, 128, true, true);
+    let px_ocean_on = renderer
+        .render_offscreen(&scene, 128, 128, true, true)
+        .expect("GPU render with ocean ON");
+
+    let mut total_land_off = 0usize;
+    let mut land_preserved = 0usize;
+    let mut total_sea_off = 0usize;
+    let mut sea_shaded_by_ocean = 0usize;
+    for (off, on) in px_ocean_off.chunks_exact(4).zip(px_ocean_on.chunks_exact(4)) {
+        if off[0] > off[2].saturating_add(15) {
+            total_land_off += 1;
+            let dr = off[0].abs_diff(on[0]);
+            let dg = off[1].abs_diff(on[1]);
+            let db = off[2].abs_diff(on[2]);
+            if dr <= 3 && dg <= 3 && db <= 3 {
+                land_preserved += 1;
+            }
+        } else if off[2] > off[0].saturating_add(15) {
+            total_sea_off += 1;
+            let dr = off[0].abs_diff(on[0]);
+            let dg = off[1].abs_diff(on[1]);
+            let db = off[2].abs_diff(on[2]);
+            if dr > 4 || dg > 4 || db > 4 {
+                sea_shaded_by_ocean += 1;
+            }
+        }
+    }
+    assert!(
+        total_land_off > 1_000 && total_sea_off > 1_000,
+        "expected balanced split land/sea test frame (land={total_land_off}, sea={total_sea_off})"
+    );
+    let land_ratio = (land_preserved as f32) / (total_land_off as f32);
+    assert!(
+        land_ratio > 0.99,
+        "GPU ocean must NOT overwrite flat land/islands outside SDF bounds (preserved {land_preserved}/{total_land_off} = {:.1}%)",
+        land_ratio * 100.0
+    );
+    let sea_ratio = (sea_shaded_by_ocean as f32) / (total_sea_off as f32);
+    assert!(
+        sea_ratio > 0.95,
+        "GPU ocean must shade the sea half cleanly (shaded {sea_shaded_by_ocean}/{total_sea_off} = {:.1}%)",
+        sea_ratio * 100.0
+    );
+
+    // 3. Toggling Ocean: Off again must restore exact bare terrain pixels!
+    vp.set_ocean_waves_enabled(false);
+    let px_ocean_off_again = renderer
+        .render_offscreen(&scene, 128, 128, true, true)
+        .expect("GPU render after toggling ocean OFF");
+    let residual_diff = px_ocean_off
+        .chunks_exact(4)
+        .zip(px_ocean_off_again.chunks_exact(4))
+        .filter(|(a, b)| a[0].abs_diff(b[0]) > 2 || a[1].abs_diff(b[1]) > 2 || a[2].abs_diff(b[2]) > 2)
+        .count();
+    assert_eq!(
+        residual_diff, 0,
+        "toggling Ocean: Off must cleanly remove all GPU ocean rendering"
+    );
+}
+
+#[test]
+fn earth_gpu_extension_multi_device_ocean_splashes_impostors_survive_secondary_renderer_and_prune() {
+    use std::sync::{Arc, Mutex, RwLock};
+    use strata_earth::{
+        bake_ship_impostor_atlas, geodetic_to_ecef, CliffSplashEmitter, CliffSplashFrameInput,
+        CoastalReliefSnapshot, EarthGpuExtension, EarthGpuFrameState, EarthQualityPreset,
+        OceanGpuFrameInput, ShipImpostorFrameInput, ShipImpostorInstance, ShipImpostorModelSpec,
+    };
+    use strata_render::scene3d::{
+        RetainedCameraUniforms, RetainedScene3D, RetainedTerrainFrame, Scene3D,
+    };
+    use strata_render::wgpu;
+    use strata_render::Wgpu3DRenderer;
+
+    let Ok(mut renderer_primary) = Wgpu3DRenderer::new_headless(wgpu::TextureFormat::Bgra8Unorm)
+    else {
+        return;
+    };
+    let Ok(mut renderer_screenshot) = Wgpu3DRenderer::new_headless_rgba8() else {
+        return;
+    };
+    let Ok(mut renderer_pdf) = Wgpu3DRenderer::new_headless(wgpu::TextureFormat::Bgra8Unorm) else {
+        return;
+    };
+
+    // Primary window uses 4x MSAA (when adapter supports it); screenshot & PDF renderers use 1x.
+    renderer_primary.set_sample_count(4);
+
+    let lat = 37.826;
+    let lon = -122.525;
+    let surface_ecef = geodetic_to_ecef(Geodetic::new(lat, lon, 0.0));
+    let eye = geodetic_to_ecef(Geodetic::new(lat, lon - 0.002, 220.0));
+    let mut cam = RetainedCameraUniforms::default();
+    cam.eye_ecef = [eye.x, eye.y, eye.z];
+    cam.sun_dir = [0.4, 0.5, 0.76];
+    cam.sun_color = [1.0, 0.96, 0.90];
+    cam.ambient_color = [0.26, 0.32, 0.42];
+    cam.view_proj_rte = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0001, 0.0],
+        [0.0, 0.0, 0.5, 1.0],
+    ];
+
+    let relief = Arc::new(CoastalReliefSnapshot {
+        revision: 11,
+        resolution: 4,
+        center_geo: (lat, lon),
+        half_span_m: 1024.0,
+        relief_rgba8: Arc::new(vec![0u8; 64]),
+        cliff_emitters: Arc::new(vec![CliffSplashEmitter {
+            lat_deg: lat,
+            lon_deg: lon,
+            ecef_pos: [surface_ecef.x, surface_ecef.y, surface_ecef.z],
+            seaward_en: [-1.0, 0.0],
+            steepness: 0.92,
+            cliff_height_m: 55.0,
+            wave_exposure: 0.88,
+            phase_seed: 0.3,
+        }]),
+    });
+
+    let atlas = Arc::new(bake_ship_impostor_atlas(&[ShipImpostorModelSpec {
+        glb_bytes: Arc::from([] as [u8; 0]),
+        target_length_m: 24.0,
+        waterline_y_norm: 0.15,
+        bow_heading_offset_deg: 0.0,
+    }]));
+    let meta = atlas.models[0];
+    let ship = ShipImpostorInstance {
+        ecef_pos: [surface_ecef.x, surface_ecef.y, surface_ecef.z],
+        heading_deg: 35.0,
+        model_row: 0,
+        width_m: meta.full_width_m,
+        height_m: meta.above_water_height_m,
+        length_m: meta.length_m,
+        alpha: 1.0,
+        speed_mps: 4.5,
+    };
+
+    let mut ocean = OceanGpuFrameInput::default();
+    ocean.enabled = true;
+    ocean.elevation_enabled = true;
+    ocean.quality = EarthQualityPreset::Low;
+    ocean.config = OceanWavesConfig::enabled();
+    ocean.wind_speed_mps = 11.0;
+    ocean.wind_angle_deg = 240.0;
+    ocean.sim_time_s = 3.5;
+    ocean.focus = Geodetic::new(lat, lon, 0.0);
+    ocean.coastal_relief = Some(Arc::clone(&relief));
+
+    let state = Arc::new(RwLock::new(EarthGpuFrameState {
+        ocean,
+        splashes: CliffSplashFrameInput {
+            enabled: true,
+            elevation_enabled: true,
+            quality: EarthQualityPreset::Low,
+            wind_speed_mps: 11.0,
+            wind_angle_deg: 240.0,
+            sim_time_s: 3.5,
+            map_2d_morph: 0.0,
+            relief: Some(relief),
+        },
+        impostors: ShipImpostorFrameInput {
+            atlas: Some(atlas),
+            instances: Arc::new(vec![ship]),
+            map_2d_morph: 0.0,
+        },
+    }));
+
+    let ext = Arc::new(Mutex::new(EarthGpuExtension::new(state)));
+    let retained = RetainedScene3D::new(cam.clone());
+    retained.update_terrain(Arc::new(RetainedTerrainFrame {
+        camera: cam,
+        geometry_revision: 1,
+        ..Default::default()
+    }));
+    retained.attach_gpu_extension(ext.clone());
+    let scene = Scene3D::new().with_retained_handle(retained);
+
+    // 1. Primary renderer (Bgra8Unorm, up to 4x MSAA)
+    let px1 = renderer_primary
+        .render_offscreen(&scene, 64, 64, true, true)
+        .expect("primary device render must succeed");
+    assert_eq!(px1.len(), 64 * 64 * 4);
+    assert_eq!(ext.lock().unwrap().cached_device_counts(), (1, 1, 1));
+
+    // 2. Secondary screenshot renderer (Rgba8Unorm, 1x MSAA) sharing the exact same RetainedScene3D
+    let px_shot = renderer_screenshot
+        .render_offscreen(&scene, 64, 64, true, true)
+        .expect("secondary screenshot device must not crash on primary device handles");
+    assert_eq!(px_shot.len(), 64 * 64 * 4);
+    assert_eq!(ext.lock().unwrap().cached_device_counts(), (2, 2, 2));
+
+    // 3. Third transient PDF renderer
+    let px_pdf = renderer_pdf
+        .render_offscreen(&scene, 32, 32, true, true)
+        .expect("third PDF device must render cleanly");
+    assert_eq!(px_pdf.len(), 32 * 32 * 4);
+    assert_eq!(ext.lock().unwrap().cached_device_counts(), (3, 3, 3));
+
+    // 4. Drop transient secondary devices and render back on primary device:
+    // primary state remains intact and both dropped devices are pruned automatically!
+    drop(renderer_screenshot);
+    drop(renderer_pdf);
+
+    let px1_again = renderer_primary
+        .render_offscreen(&scene, 64, 64, true, true)
+        .expect("primary device must continue rendering cleanly after secondary devices drop");
+    assert_eq!(px1_again.len(), 64 * 64 * 4);
+    assert_eq!(
+        ext.lock().unwrap().cached_device_counts(),
+        (1, 1, 1),
+        "dropped secondary devices must be pruned automatically from ocean, splash, and impostor caches"
+    );
+}
+
+#[test]
+fn earth_viewport_live_ocean_survives_secondary_screenshot_renderer() {
+    use strata_render::scene3d::Scene3D;
+    use strata_render::wgpu;
+    use strata_render::Wgpu3DRenderer;
+
+    let Ok(mut window_renderer) = Wgpu3DRenderer::new_headless(wgpu::TextureFormat::Bgra8Unorm)
+    else {
+        return;
+    };
+    let Ok(mut screenshot_renderer) = Wgpu3DRenderer::new_headless_rgba8() else {
+        return;
+    };
+
+    let mut input = input_at(21.27, -157.83, 600.0);
+    input.ocean_waves = OceanWavesConfig::enabled();
+    let vp = EarthViewport::new(&input, Box::new(MemoryTileSource::default()));
+    vp.sync_now();
+
+    let scene = Scene3D::new().with_retained_handle(vp.retained_scene());
+    let win_px_1 = window_renderer
+        .render_offscreen(&scene, 64, 64, true, true)
+        .expect("window device ocean frame 1");
+    assert_eq!(win_px_1.len(), 64 * 64 * 4);
+
+    // Simulates live MCP take_screenshot creating/using a secondary Wgpu3DRenderer device.
+    let shot_px = screenshot_renderer
+        .render_offscreen(&scene, 64, 64, true, true)
+        .expect("screenshot device ocean frame must succeed without wgpu-core buffer panic");
+    assert_eq!(shot_px.len(), 64 * 64 * 4);
+
+    let win_px_2 = window_renderer
+        .render_offscreen(&scene, 64, 64, true, true)
+        .expect("window device ocean frame 2 after screenshot");
+    assert_eq!(win_px_2.len(), 64 * 64 * 4);
+}
+
 

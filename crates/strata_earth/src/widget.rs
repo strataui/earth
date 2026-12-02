@@ -526,12 +526,15 @@ impl EarthViewState {
 
         let is_2d = self.viewport.view_mode() == EarthViewMode::Mode2D;
         let vp_ref = &self.viewport;
-        let orbit_dirty = self
-            .orbit
-            .step_damping(dt_s, is_2d, |lat, lon| vp_ref.sample_ground_elevation_m(lat, lon));
+        let (orbit_dirty, orbit_motion_active) = self.orbit.step_damping_detailed(
+            dt_s,
+            is_2d,
+            |lat, lon| vp_ref.sample_ground_elevation_m(lat, lon),
+        );
 
-        let camera_moving =
-            host_loc_dirty || self.camera_sync_pending || orbit_dirty || trans_dirty;
+        let user_camera_moving =
+            host_loc_dirty || self.camera_sync_pending || orbit_motion_active || trans_dirty;
+        let camera_moving = user_camera_moving || orbit_dirty;
         // Apply current frame's camera pose BEFORE dynamic plugins (`ShipsPlugin`, `OceanWavesPlugin`,
         // `EarthGpuExtension`) step, eliminating 1-frame camera lag while preserving a single
         // coalesced retained-scene publication inside `sync_camera()`.
@@ -543,12 +546,22 @@ impl EarthViewState {
             !self.orbit.is_dragging(),
             camera_moving,
         );
-        if camera_moving {
+        if user_camera_moving {
             self.sync_camera();
+        } else if orbit_dirty {
+            // Passive focus-ground elevation settling: publish the smoothed GPU camera at 144 Hz
+            // without resetting Idle Hi-Res or canceling queued refinement tiles.
+            let vw = self.orbit.viewport_w;
+            let vh = self.orbit.viewport_h;
+            let (cam, up_opt) = self.orbit.to_camera_and_up_clamped(is_2d, |lat, lon| {
+                self.viewport.sample_ground_elevation_m(lat, lon)
+            });
+            self.viewport
+                .update_camera_gpu_only_with_up(&cam, up_opt, vw, vh);
         }
         let idle_refined = self.viewport.step_idle_refinement(
             dt_s,
-            camera_moving || self.orbit.is_dragging() || self.orbit.is_flying(),
+            user_camera_moving || self.orbit.is_dragging() || self.orbit.is_flying(),
         );
         let canvas_dirty = host_loc_dirty
             || tile_dirty
@@ -702,6 +715,19 @@ impl EarthView {
 
     pub fn controls_config(&self) -> EarthControlsConfig {
         self.state.borrow().controls
+    }
+
+    /// Captures a live terrain-resolution and streaming-fetch debug snapshot (active worker slots,
+    /// top priority-queued requests, and recent completions) without blocking on HTTP or terrain builds.
+    pub fn fetch_debug_snapshot(
+        &self,
+        max_queued: usize,
+        max_recent: usize,
+    ) -> crate::worker::EarthFetchDebugSnapshot {
+        self.state
+            .borrow()
+            .viewport
+            .fetch_debug_snapshot(max_queued, max_recent)
     }
 
     // -------------------------------------------------------------------------

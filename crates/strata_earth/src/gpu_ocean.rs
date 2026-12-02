@@ -20,14 +20,111 @@ use strata_render::gpu_ext::GpuExtensionFrameCtx;
 use strata_render::wgpu;
 
 use crate::geodesy::{
-    ecef_to_geodetic, geodetic_to_ecef, project_morphed_point_and_frame, stabilized_surface_morph,
-    wgs84, wrap_longitude, Geodetic, LocalFrame, TileProjection,
+    morphed_east_cos_scale, project_morphed_point_and_frame, stabilized_surface_morph,
+    unproject_morphed_surface_lat_lon, wgs84, wrap_longitude, Geodetic, LocalFrame,
+    SurfaceMorphParams, TileProjection,
 };
+use crate::gpu_extension::DeviceResourceCache;
 use crate::ocean::{CoastalReliefSnapshot, CoastalSdfSnapshot};
 use crate::scene::{EarthQualityPreset, OceanWavesConfig};
 
 /// Patch physical wavelengths (metres) for the 3 FFT ocean cascades.
 pub const OCEAN_CASCADE_LENGTHS_M: [f32; 3] = [380.0, 64.0, 11.0];
+
+/// Exact world-locked clipmap anchor, WGS84 principal curvatures, and per-cascade `f64`-wrapped
+/// conformal Mercator UV origins ensuring zero wave drift under pan, zoom, and 360° orbit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OceanAnchorFrame {
+    pub snapped_lat: f64,
+    pub snapped_lon: f64,
+    pub eye_alt_m: f64,
+    pub mesh_scale: f64,
+    pub origin_ecef: strata_render::camera64::DVec3,
+    pub frame: LocalFrame,
+    pub inv_rn: f32,
+    pub inv_rm: f32,
+    pub east_m_per_dlon: f32,
+    pub inv_east_scale: f32,
+    pub inv_north_scale: f32,
+    pub uv0_origin: [f32; 2],
+    pub uv1_origin: [f32; 2],
+    pub uv2_origin: [f32; 2],
+}
+
+/// Computes the world-snapped clipmap anchor, exact WGS84 ellipsoid principal curvatures
+/// `(1/R_N, 1/R_M)`, and per-cascade `f64` wrapped UV origins matching `project_morphed_point_and_frame`.
+pub(crate) fn compute_ocean_anchor_frame(
+    eye: strata_render::camera64::DVec3,
+    morph: SurfaceMorphParams,
+    cascade_lengths: [f32; 3],
+) -> OceanAnchorFrame {
+    let flat_t = morph.flat_blend.clamp(0.0, 1.0);
+    let (ground_lat, ground_lon) = unproject_morphed_surface_lat_lon(eye, 0.0, morph);
+    let (ground_ecef, ground_frame) =
+        project_morphed_point_and_frame(ground_lat, ground_lon, 0.0, morph);
+    let eye_alt_m = eye.sub(ground_ecef).dot(ground_frame.up).max(2.0);
+
+    // Power-of-2 altitude scale so vertices snap cleanly to discrete world grid steps.
+    let mesh_scale = 2.0f64.powf((eye_alt_m / 96.0).max(1.0).log2().floor().clamp(0.0, 5.0));
+    let snap_m = 8.0 * mesh_scale;
+    let anchor_lat_raw = ground_lat.clamp(-84.5, 84.5);
+    let anchor_lon_raw = wrap_longitude(ground_lon);
+    let lat_step_deg = (snap_m / wgs84::A).to_degrees().max(1e-7);
+    let snapped_lat = (anchor_lat_raw / lat_step_deg).round() * lat_step_deg;
+    let snapped_lat_rad = snapped_lat.clamp(-84.9, 84.9).to_radians();
+    let cos_snapped = snapped_lat_rad.cos().abs().max(0.15);
+    let eff_cos_25d =
+        morphed_east_cos_scale(snapped_lat, morph.focus.lat_deg, flat_t, morph.map_2d_morph);
+    let east_m_per_dlon = ((1.0 - flat_t) * cos_snapped + flat_t * eff_cos_25d).max(0.15);
+    let lon_step_deg = (lat_step_deg / east_m_per_dlon).max(1e-7);
+    let snapped_lon = wrap_longitude((anchor_lon_raw / lon_step_deg).round() * lon_step_deg);
+
+    let (origin_ecef, frame) =
+        project_morphed_point_and_frame(snapped_lat, snapped_lon, 0.0, morph);
+
+    // Exact WGS84 ellipsoid principal radii of curvature at `snapped_lat`:
+    //   R_N = a / sqrt(1 - e^2 sin^2(lat))      (East-West prime vertical)
+    //   R_M = a(1 - e^2) / (1 - e^2 sin^2)^(3/2) (North-South meridional)
+    let sin_lat = snapped_lat_rad.sin();
+    let denom = (1.0 - wgs84::E2 * sin_lat * sin_lat).max(1e-6).sqrt();
+    let r_n = wgs84::A / denom;
+    let r_m = wgs84::A * (1.0 - wgs84::E2) / (denom * denom * denom);
+
+    // Exact conformal Web Mercator coordinates at origin wrapped per cascade in f64, paired with
+    // exact local ground-metre-to-Mercator derivatives accounting for both WGS84 oblateness
+    // (`R_N`, `R_M`) in 3D and `project_morphed_point_and_frame` scaling in 2.5D so
+    // `uv_origin + (en * inv_scale) / L` has zero drift under pan, zoom, and 360° orbit!
+    let merc_x = wgs84::A * snapped_lon.to_radians();
+    let merc_y = wgs84::A * (std::f64::consts::FRAC_PI_4 + snapped_lat_rad * 0.5).tan().ln();
+    let r_east_m_per_rad = (1.0 - flat_t) * (r_n * cos_snapped) + flat_t * (wgs84::A * eff_cos_25d);
+    let r_north_m_per_rad = (1.0 - flat_t) * r_m + flat_t * wgs84::A;
+    let inv_east_scale = (wgs84::A / r_east_m_per_rad.max(1.0)) as f32;
+    let inv_north_scale = (wgs84::A / (r_north_m_per_rad * cos_snapped).max(1.0)) as f32;
+    let wrap_uv = |len_m: f32| -> [f32; 2] {
+        let l = (len_m as f64).max(1.0);
+        [
+            (merc_x / l).rem_euclid(1.0) as f32,
+            (merc_y / l).rem_euclid(1.0) as f32,
+        ]
+    };
+
+    OceanAnchorFrame {
+        snapped_lat,
+        snapped_lon,
+        eye_alt_m,
+        mesh_scale,
+        origin_ecef,
+        frame,
+        inv_rn: (1.0 / r_n) as f32,
+        inv_rm: (1.0 / r_m) as f32,
+        east_m_per_dlon: east_m_per_dlon as f32,
+        inv_east_scale,
+        inv_north_scale,
+        uv0_origin: wrap_uv(cascade_lengths[0]),
+        uv1_origin: wrap_uv(cascade_lengths[1]),
+        uv2_origin: wrap_uv(cascade_lengths[2]),
+    }
+}
 
 /// Quality-tiered FFT resolution and cascade count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -790,14 +887,18 @@ struct OceanRenderUniforms {
     inv_view_proj_rte: mat4x4<f32>,
     // xyz = origin_ecef - eye_ecef (RTE!), w = mesh_scale (power of 2)
     origin_rel_scale: vec4<f32>,
-    // xyz = basis_east, w = earth_radius_m
-    basis_east_radius: vec4<f32>,
-    // xyz = basis_north, w = flat_blend (0 = WGS84 sphere, 1 = 2.5D plane)
+    // xyz = basis_east, w = inv_rn (1.0 / R_N(lat))
+    basis_east_inv_rn: vec4<f32>,
+    // xyz = basis_north, w = flat_blend (0 = WGS84 ellipsoid, 1 = 2.5D plane)
     basis_north_flat: vec4<f32>,
     // xyz = basis_up, w = map_2d_morph (0..1)
     basis_up_map2d: vec4<f32>,
-    // xy = world_merc_origin_m (modded to avoid f32 wrap drift), z = time_s, w = num_cascades
-    world_origin_time: vec4<f32>,
+    // xy = f64-wrapped cascade 0 UV origin [0..1), zw = cascade 1 UV origin [0..1)
+    uv_origin_01: vec4<f32>,
+    // xy = f64-wrapped cascade 2 UV origin [0..1), z = inv_east_scale, w = inv_north_scale
+    uv_origin_2_scale: vec4<f32>,
+    // x = time_s, y = num_cascades, z = inv_rm (1.0 / R_M(lat)), w = eye_alt_m
+    time_casc_curv: vec4<f32>,
     // xyz = sun_dir, w = sun_elev
     sun_dir_elev: vec4<f32>,
     // rgb = sun_color, w = glint_intensity
@@ -818,6 +919,8 @@ struct OceanRenderUniforms {
     cascade_wind: vec4<f32>,
     // x = wind_dir_e, y = wind_dir_n, z = has_depth_copy (0/1), w = weather_haze
     wind_depth: vec4<f32>,
+    // x = has_terrain_mask (0/1), y = coastal_shoaling_on (0/1), z = east_m_per_dlon, w = unused
+    mask_flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: OceanRenderUniforms;
@@ -829,6 +932,7 @@ struct OceanRenderUniforms {
 @group(0) @binding(6) var clamp_sampler: sampler;
 @group(0) @binding(7) var land_mask_tex: texture_2d<f32>;
 @group(0) @binding(8) var scene_depth_tex: texture_depth_2d;
+@group(0) @binding(9) var terrain_water_mask_tex: texture_2d<f32>;
 
 struct VsIn {
     @location(0) local_en: vec2<f32>,
@@ -839,7 +943,7 @@ struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_rel: vec3<f32>,
     @location(1) local_en_m: vec2<f32>,
-    @location(2) world_merc_m: vec2<f32>,
+    @location(2) merc_en_m: vec2<f32>,
     @location(3) surface_up: vec3<f32>,
     @location(4) wave_height_m: f32,
 };
@@ -850,30 +954,37 @@ fn hash21(p: vec2<f32>) -> f32 {
     return fract((p3.x + p3.y) * d);
 }
 
-fn value_noise(p: vec2<f32>) -> f32 {
-    let i = floor(p);
+// Strictly periodic value noise (`p` wraps modulo `period`), guaranteeing zero seams when
+// f64-wrapped cascade UV origins cross integer boundaries.
+fn periodic_noise(p: vec2<f32>, period: f32) -> f32 {
+    let i0 = floor(p);
     let f = fract(p);
     let u2 = f * f * (3.0 - 2.0 * f);
-    let a = hash21(i);
-    let b = hash21(i + vec2<f32>(1.0, 0.0));
-    let c = hash21(i + vec2<f32>(0.0, 1.0));
-    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    let i0w = i0 - floor(i0 / period) * period;
+    let i1 = i0 + vec2<f32>(1.0, 1.0);
+    let i1w = i1 - floor(i1 / period) * period;
+    let a = hash21(vec2<f32>(i0w.x, i0w.y));
+    let b = hash21(vec2<f32>(i1w.x, i0w.y));
+    let c = hash21(vec2<f32>(i0w.x, i1w.y));
+    let d = hash21(vec2<f32>(i1w.x, i1w.y));
     return mix(mix(a, b, u2.x), mix(c, d, u2.x), u2.y);
 }
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     let scale = u.origin_rel_scale.w;
-    let en = in.local_en * scale;
-    let world_en = u.world_origin_time.xy + en;
+    // Apply outer-ring T-junction snap vector so all 11 clipmap rings form a single watertight sheet.
+    let en = (in.local_en + in.morph_en) * scale;
+    let merc_en = vec2<f32>(en.x * u.uv_origin_2_scale.z, en.y * u.uv_origin_2_scale.w);
 
-    let east = u.basis_east_radius.xyz;
+    let east = u.basis_east_inv_rn.xyz;
     let north = u.basis_north_flat.xyz;
     let up = u.basis_up_map2d.xyz;
-    let radius = max(u.basis_east_radius.w, 100000.0);
+    let inv_rn = u.basis_east_inv_rn.w;
+    let inv_rm = u.time_casc_curv.z;
     let flat_t = clamp(u.basis_north_flat.w, 0.0, 1.0);
 
-    // Sample 3-cascade FFT displacement at world coordinates, attenuated gently by distance & shore.
+    // Sample 3-cascade FFT displacement at world-locked conformal Mercator UVs.
     let r2 = dot(en, en);
     let dist_from_origin = sqrt(r2);
     let dist_atten = 1.0 - smoothstep(1400.0, 14000.0, dist_from_origin);
@@ -881,40 +992,62 @@ fn vs_main(in: VsIn) -> VsOut {
     var shore_atten = 1.0;
     if u.sdf_bounds.w > 0.5 && u.sdf_bounds.z > 1.0 {
         let sdf_uv = (en - u.sdf_bounds.xy) / (2.0 * u.sdf_bounds.z) + vec2<f32>(0.5, 0.5);
-        if sdf_uv.x >= 0.0 && sdf_uv.x <= 1.0 && sdf_uv.y >= 0.0 && sdf_uv.y <= 1.0 {
-            let s = textureSampleLevel(coastal_sdf_tex, clamp_sampler, sdf_uv, 0.0);
-            shore_atten = smoothstep(0.0, 0.14, s.g) * smoothstep(0.05, 0.55, s.r);
+        let edge_d = min(min(sdf_uv.x, 1.0 - sdf_uv.x), min(sdf_uv.y, 1.0 - sdf_uv.y));
+        let sdf_w = smoothstep(0.01, 0.12, edge_d);
+        if sdf_w > 0.001 {
+            let s = textureSampleLevel(
+                coastal_sdf_tex,
+                clamp_sampler,
+                clamp(sdf_uv, vec2<f32>(0.0), vec2<f32>(1.0)),
+                0.0,
+            );
+            let local_shore = smoothstep(0.0, 0.16, s.g) * smoothstep(0.10, 0.60, s.r);
+            shore_atten = mix(1.0, local_shore, sdf_w);
         }
     }
 
+    let uv0 = u.uv_origin_01.xy + merc_en / u.cascade_wind.x;
+    let uv1 = u.uv_origin_01.zw + merc_en / u.cascade_wind.y;
+    let uv2 = u.uv_origin_2_scale.xy + merc_en / u.cascade_wind.z;
+
     var disp = vec3<f32>(0.0);
-    let n_casc = u.world_origin_time.w;
-    let d0 = textureSampleLevel(disp_tex, fft_sampler, world_en / u.cascade_wind.x, 0, 0.0);
+    let n_casc = u.time_casc_curv.y;
+    let d0 = textureSampleLevel(disp_tex, fft_sampler, uv0, 0, 0.0);
     disp += d0.xyz;
     if n_casc > 1.5 {
-        let d1 = textureSampleLevel(disp_tex, fft_sampler, world_en / u.cascade_wind.y, 1, 0.0);
+        let d1 = textureSampleLevel(disp_tex, fft_sampler, uv1, 1, 0.0);
         disp += d1.xyz * (1.0 - smoothstep(450.0, 2600.0, dist_from_origin));
     }
     if n_casc > 2.5 {
-        let d2 = textureSampleLevel(disp_tex, fft_sampler, world_en / u.cascade_wind.z, 2, 0.0);
+        let d2 = textureSampleLevel(disp_tex, fft_sampler, uv2, 2, 0.0);
         disp += d2.xyz * (1.0 - smoothstep(90.0, 420.0, dist_from_origin));
     }
-    disp *= dist_atten * shore_atten * (1.0 - u.basis_up_map2d.w) * u.sky_top_fade.w;
+    let env_atten = dist_atten * shore_atten * (1.0 - u.basis_up_map2d.w) * u.sky_top_fade.w;
+    disp *= env_atten;
 
-    // Exact WGS84 sea-level curvature drop (`0.0 m` sea level; zero drop in 2.5D tangent plane).
-    let r2_clamped = min(r2, radius * radius * 0.85);
-    let curve_drop = -(r2_clamped / (radius + sqrt(max(radius * radius - r2_clamped, 1.0)))) * (1.0 - flat_t);
-    let local_p = east * (en.x + disp.x) + north * (en.y + disp.y) + up * (curve_drop + disp.z);
+    // Keep ocean troughs strictly above 0.0 m sea-level terrain tiles (zero trough Z-fighting),
+    // with tiny centimetre clearance up close for ship waterlines & beaches and gentle far-field
+    // clearance over coarse terrain LOD chord sag.
+    let trough_lift = 0.36 * env_atten;
+    let chord_clear = 0.04 + dist_from_origin * 0.00020 * (1.0 - flat_t * 0.55);
+    let wave_up = max(disp.z + trough_lift, 0.0) + chord_clear;
+
+    // Exact 2-term WGS84 principal-radii ellipsoid drop (sub-mm accurate over 65.5 km; eliminates
+    // sphere-vs-ellipsoid mismatch and f32 radius^2 cancellation rings).
+    let ex = en.x * inv_rn;
+    let ny = en.y * inv_rm;
+    let u_curv = min(ex * ex + ny * ny, 0.5);
+    let curve_drop = -0.5 * (en.x * ex + en.y * ny) * (1.0 + 0.25 * u_curv) * (1.0 - flat_t);
+    let local_p = east * (en.x + disp.x) + north * (en.y + disp.y) + up * (curve_drop + wave_up);
     let world_rel = u.origin_rel_scale.xyz + local_p;
 
-    // Curved local up normal for accurate lighting across the horizon.
-    let s_up = normalize(up * radius + (east * en.x + north * en.y) * (1.0 - flat_t));
+    let s_up = normalize(up + (east * ex + north * ny) * (1.0 - flat_t));
 
     var out: VsOut;
     out.clip_pos = u.view_proj_rte * vec4<f32>(world_rel, 1.0);
     out.world_rel = world_rel;
     out.local_en_m = en;
-    out.world_merc_m = world_en;
+    out.merc_en_m = merc_en;
     out.surface_up = s_up;
     out.wave_height_m = disp.z;
     return out;
@@ -925,82 +1058,74 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let view_vec = -in.world_rel;
     let cam_dist_m = max(length(view_vec), 0.1);
     let V = view_vec / cam_dist_m;
-    let east = u.basis_east_radius.xyz;
+    let east = u.basis_east_inv_rn.xyz;
     let north = u.basis_north_flat.xyz;
     let up = normalize(in.surface_up);
 
-    // 1. Strict land & inland-basin masking (Death Valley / Dead Sea never get water!).
-    let lat_deg = clamp(u.coast_geo.y + (in.local_en_m.y / 111320.0), -89.5, 89.5);
-    let cos_lat = max(cos(lat_deg * PI / 180.0), 0.15);
-    let lon_deg = u.coast_geo.z + (in.local_en_m.x / (111320.0 * cos_lat));
-    let lm_u = fract((lon_deg + 180.0) / 360.0);
-    let lm_v = clamp((90.0 - lat_deg) / 180.0, 0.001, 0.999);
-    let global_land = textureSample(land_mask_tex, clamp_sampler, vec2<f32>(lm_u, lm_v)).r;
-
-    var water_mask = 1.0 - smoothstep(0.18, 0.68, global_land);
+    // 1. Smooth feathered coastal SDF lookup (distance-to-shore, shore direction, cliff relief).
+    var sdf_weight = 0.0;
+    var sdf_water = 1.0;
     var dist_shore_m = 2000.0;
     var toward_land = vec2<f32>(0.0, 0.0);
     var cliff_steepness = 0.0;
     var cliff_height_norm = 0.0;
     var wave_exposure = 0.5;
-    var in_sdf = false;
-
     if u.sdf_bounds.w > 0.5 && u.sdf_bounds.z > 1.0 {
         let sdf_uv = (in.local_en_m - u.sdf_bounds.xy) / (2.0 * u.sdf_bounds.z) + vec2<f32>(0.5, 0.5);
-        if sdf_uv.x >= 0.01 && sdf_uv.x <= 0.99 && sdf_uv.y >= 0.01 && sdf_uv.y <= 0.99 {
-            in_sdf = true;
-            let sdf = textureSample(coastal_sdf_tex, clamp_sampler, sdf_uv);
-            water_mask = sdf.r;
-            dist_shore_m = sdf.g * u.coast_geo.x;
-            toward_land = sdf.ba * 2.0 - vec2<f32>(1.0, 1.0);
+        let edge_d = min(min(sdf_uv.x, 1.0 - sdf_uv.x), min(sdf_uv.y, 1.0 - sdf_uv.y));
+        sdf_weight = smoothstep(0.02, 0.14, edge_d);
+        if sdf_weight > 0.001 {
+            let suv = clamp(sdf_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+            let sdf = textureSampleLevel(coastal_sdf_tex, clamp_sampler, suv, 0.0);
+            sdf_water = sdf.r;
+            dist_shore_m = mix(2000.0, sdf.g * u.coast_geo.x, sdf_weight);
+            toward_land = (sdf.ba * 2.0 - vec2<f32>(1.0, 1.0)) * sdf_weight;
             if u.coast_geo.w > 0.5 {
-                let rel = textureSample(coastal_relief_tex, clamp_sampler, sdf_uv);
-                cliff_steepness = rel.r;
-                cliff_height_norm = rel.g;
-                wave_exposure = rel.b;
+                let rel = textureSampleLevel(coastal_relief_tex, clamp_sampler, suv, 0.0);
+                cliff_steepness = rel.r * sdf_weight;
+                cliff_height_norm = rel.g * sdf_weight;
+                wave_exposure = mix(0.5, rel.b, sdf_weight);
             }
         }
     }
-    if water_mask < 0.025 {
-        discard;
-    }
 
-    // 2. Reconstruct true seabed / hull water depth from hardware scene_depth_copy.
-    var ray_depth_m = 60.0;
-    var vert_depth_m = 45.0;
-    if u.wind_depth.z > 0.5 {
-        let px = clamp(
-            vec2<i32>(floor(in.clip_pos.xy)),
-            vec2<i32>(0, 0),
-            vec2<i32>(max(i32(u.viewport_target.z) - 1, 0), max(i32(u.viewport_target.w) - 1, 0)),
+    // 2. Full-horizon pixel-accurate land/water masking from native terrain imagery pass
+    //    (zero 1 km SDF square cutoffs; graceful fallback to global land_mask + SDF when no terrain).
+    var water_mask = 1.0;
+    if u.mask_flags.x > 0.5 {
+        let screen_uv = clamp(
+            in.clip_pos.xy / max(u.viewport_target.zw, vec2<f32>(1.0)),
+            vec2<f32>(0.0),
+            vec2<f32>(1.0),
         );
-        let d_bg = textureLoad(scene_depth_tex, px, 0);
-        if d_bg < 0.99999 {
-            let uv_screen = in.clip_pos.xy / max(u.viewport_target.xy, vec2<f32>(1.0));
-            let ndc = vec2<f32>(uv_screen.x * 2.0 - 1.0, 1.0 - uv_screen.y * 2.0);
-            let bg_h = u.inv_view_proj_rte * vec4<f32>(ndc, d_bg, 1.0);
-            let bg_rel = bg_h.xyz / max(abs(bg_h.w), 1e-6);
-            let bg_dist = length(bg_rel);
-            ray_depth_m = max(0.0, bg_dist - cam_dist_m);
-            vert_depth_m = max(0.0, dot(in.world_rel - bg_rel, up));
-        }
+        water_mask = textureSampleLevel(terrain_water_mask_tex, clamp_sampler, screen_uv, 0.0).r;
+    } else {
+        let lat_deg = clamp(u.coast_geo.y + (in.local_en_m.y / 111320.0), -89.5, 89.5);
+        let east_cos = max(u.mask_flags.z, 0.15);
+        let lon_deg = u.coast_geo.z + (in.local_en_m.x / (111320.0 * east_cos));
+        let lm_u = fract((lon_deg + 180.0) / 360.0);
+        let lm_v = clamp((90.0 - lat_deg) / 180.0, 0.001, 0.999);
+        let global_land = textureSampleLevel(land_mask_tex, clamp_sampler, vec2<f32>(lm_u, lm_v), 0.0).r;
+        let global_water = 1.0 - smoothstep(0.18, 0.68, global_land);
+        water_mask = mix(global_water, sdf_water, sdf_weight);
     }
 
-    // 3. Multi-cascade FFT normals + Toksvig/LEAN filtered roughness (zero far shimmer!).
-    let n_casc = u.world_origin_time.w;
-    let uv0 = in.world_merc_m / u.cascade_wind.x;
-    let uv1 = in.world_merc_m / u.cascade_wind.y;
-    let uv2 = in.world_merc_m / u.cascade_wind.z;
+    // 3. World-locked multi-cascade FFT normals + Toksvig/LEAN filtered roughness (zero far shimmer!).
+    //    Sampled before discard to preserve exact quad derivatives for hardware mip selection.
+    let n_casc = u.time_casc_curv.y;
+    let uv0 = u.uv_origin_01.xy + in.merc_en_m / u.cascade_wind.x;
+    let uv1 = u.uv_origin_01.zw + in.merc_en_m / u.cascade_wind.y;
+    let uv2 = u.uv_origin_2_scale.xy + in.merc_en_m / u.cascade_wind.z;
 
     let s0 = textureSample(slope_tex, fft_sampler, uv0, 0);
-    let d0 = textureSample(disp_tex, fft_sampler, uv0, 0);
+    let d0 = textureSampleLevel(disp_tex, fft_sampler, uv0, 0, 0.0);
     var slope = s0.xy;
     var slope_sq = s0.zw;
     var foam_jac = d0.w;
 
     if n_casc > 1.5 {
         let s1 = textureSample(slope_tex, fft_sampler, uv1, 1);
-        let d1 = textureSample(disp_tex, fft_sampler, uv1, 1);
+        let d1 = textureSampleLevel(disp_tex, fft_sampler, uv1, 1, 0.0);
         let w1 = 1.0 - smoothstep(1500.0, 9000.0, cam_dist_m);
         slope += s1.xy * w1;
         slope_sq += s1.zw * w1;
@@ -1008,15 +1133,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     if n_casc > 2.5 {
         let s2 = textureSample(slope_tex, fft_sampler, uv2, 2);
-        let d2 = textureSample(disp_tex, fft_sampler, uv2, 2);
+        let d2 = textureSampleLevel(disp_tex, fft_sampler, uv2, 2, 0.0);
         let w2 = 1.0 - smoothstep(220.0, 1600.0, cam_dist_m);
         slope += s2.xy * w2;
         slope_sq += s2.zw * w2;
         foam_jac = max(foam_jac, d2.w * w2 * 0.65);
     }
 
+    if water_mask < 0.02 {
+        discard;
+    }
+
     let detail_fade = 1.0 - smoothstep(6000.0, 42000.0, cam_dist_m);
-    let shore_calm = select(1.0, smoothstep(0.0, 26.0, dist_shore_m) * 0.8 + 0.2, in_sdf);
+    let shore_calm = mix(1.0, smoothstep(0.0, 26.0, dist_shore_m) * 0.8 + 0.2, sdf_weight);
     slope *= detail_fade * shore_calm;
 
     let N = normalize(up - east * slope.x - north * slope.y);
@@ -1025,7 +1154,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let var_scalar = clamp(slope_var.x + slope_var.y, 0.0, 0.85);
     let roughness = clamp(sqrt(0.045 * 0.045 + var_scalar * 0.35), 0.045, 0.68);
 
-    // 4. Physical lighting: Beer-Lambert absorption, Schlick Fresnel, sky reflection, SSS, GGX sun glitter.
+    // 4. Physical lighting: Beer-Lambert absorption, Schlick Fresnel, sky reflection, SSS, GGX glitter.
     let L = normalize(u.sun_dir_elev.xyz);
     let sun_vis = smoothstep(-0.04, 0.14, u.sun_dir_elev.w);
     let sun_col = u.sun_color_glint.rgb * sun_vis;
@@ -1035,8 +1164,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ndotl = max(dot(N, L), 0.0);
     let fresnel = clamp(0.02 + 0.98 * pow(1.0 - ndotv, 5.0), 0.02, 0.98);
 
-    // Beer-Lambert shallow turquoise -> deep pelagic sapphire color ramp.
-    let eff_depth = min(ray_depth_m, select(60.0, dist_shore_m * 0.35 + 1.5, in_sdf));
+    // Beer-Lambert shallow turquoise -> deep pelagic sapphire color ramp driven smoothly by coastal
+    // shore distance (open ocean always renders deep sapphire rather than flat-terrain depth).
+    let eff_depth = mix(48.0, clamp(dist_shore_m * 0.28 + 1.2, 1.0, 48.0), sdf_weight);
     let absorb = exp(-eff_depth * vec3<f32>(0.42, 0.14, 0.06));
     let deep_col = vec3<f32>(0.012, 0.048, 0.095);
     let shallow_col = vec3<f32>(0.045, 0.28, 0.31);
@@ -1063,60 +1193,63 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var color = mix(water_body * (amb_col + sun_col * (0.22 + 0.78 * ndotl)) + sss, sky_refl, fresnel) + spec_sun;
 
-    // 5. Deterministic shoreline beach surf (3.5:1 aligned rollers), cliff-base whitewater boil,
-    //    and hull/rock contact foam!
-    var foam_total = foam_jac * smoothstep(4.0, 18.0, u.cascade_wind.w) * 0.72;
+    // 5. World-locked, zero-aliasing coastal surf & sea-cliff whitewater boil (strictly periodic in
+    //    cascade UVs so curved shorelines never alias into static noise!).
+    var foam_total = foam_jac * smoothstep(4.0, 18.0, u.cascade_wind.w) * 0.68;
 
-    if in_sdf {
-        let t_len = length(toward_land);
-        let dir_shore = select(vec2<f32>(1.0, 0.0), toward_land / t_len, t_len > 0.05);
-        let dir_tang = vec2<f32>(-dir_shore.y, dir_shore.x);
-        // Stretch foam grain 3.5:1 parallel to the shoreline contour (never isotropic noise patches!).
-        let along_shore = dot(in.world_merc_m, dir_tang);
-        let across_shore = dot(in.world_merc_m, dir_shore);
-        let lace_uv = vec2<f32>(along_shore * 0.045, across_shore * 0.16);
-        let lace = value_noise(lace_uv) * 0.65 + value_noise(lace_uv * 2.3 + vec2<f32>(7.1, 3.4)) * 0.35;
+    if u.mask_flags.y > 0.5 && sdf_weight > 0.01 {
+        let surf_fade_dist = 1.0 - smoothstep(2500.0, 14000.0, cam_dist_m);
+        if surf_fade_dist > 0.005 {
+            let fine_vis = 1.0 - smoothstep(280.0, 2200.0, cam_dist_m);
+            let n_coarse = periodic_noise(uv0 * 16.0, 16.0);
+            let n_med = periodic_noise(uv1 * 8.0, 8.0);
+            let n_fine = periodic_noise(uv2 * 4.0, 4.0);
 
-        let t_s = u.world_origin_time.z;
-        let swell_speed = clamp(3.2 + u.cascade_wind.w * 0.22, 2.5, 7.5);
-        let wave_len = clamp(24.0 + u.cascade_wind.w * 1.8, 22.0, 58.0);
-        let roller_phase = (dist_shore_m / wave_len) * TAU + t_s * (swell_speed / wave_len) * TAU
-            + (lace - 0.5) * 1.15;
+            let t_s = u.time_casc_curv.x;
+            let t_len = length(toward_land);
+            // Damp breaking rollers inside tight sheltered coves/creeks where opposing shores cancel.
+            let open_coast_w = smoothstep(0.30, 0.80, t_len);
+            let swell_speed = clamp(2.8 + u.cascade_wind.w * 0.20, 2.5, 6.5);
+            let wave_len = clamp(28.0 + u.cascade_wind.w * 1.6, 26.0, 56.0);
 
-        // Gentle beach surf rollers (`cliff_steepness < 0.35`): periodic shore-parallel lines + swash.
-        let beach_weight = 1.0 - smoothstep(0.22, 0.45, cliff_steepness);
-        let surf_zone = (1.0 - smoothstep(6.0, 95.0, dist_shore_m)) * beach_weight;
-        let roller_crest = pow(max(0.0, sin(roller_phase)), 6.0);
-        let swash_kiss = (1.0 - smoothstep(0.0, 14.0, dist_shore_m)) * (0.45 + 0.55 * lace);
-        let beach_foam = clamp((roller_crest * (0.45 + 0.55 * lace) * surf_zone) + swash_kiss * beach_weight * 0.72, 0.0, 1.0);
+            // Smooth organic distance warp breaks up rigid topographic shoreline outlines.
+            let warped_dist = dist_shore_m + (n_coarse - 0.5) * 18.0 + (n_med - 0.5) * 6.0;
+            let roller_phase = (warped_dist / wave_len) * TAU + t_s * (swell_speed / wave_len) * TAU;
 
-        // Steep sea-cliff whitewater boil (`cliff_steepness >= 0.35`): intense pulsing surge at rock base!
-        let cliff_weight = smoothstep(0.25, 0.55, cliff_steepness);
-        let surge_pulse = 0.55 + 0.45 * pow(0.5 + 0.5 * sin(t_s * 1.15 + along_shore * 0.025), 2.0);
-        let boil_zone = 1.0 - smoothstep(0.0, 42.0 + 36.0 * cliff_height_norm, dist_shore_m);
-        let cliff_boil = cliff_weight * boil_zone * surge_pulse * (0.55 + 0.45 * lace) * (0.6 + 0.4 * wave_exposure);
+            let beach_w = (1.0 - smoothstep(0.22, 0.48, cliff_steepness)) * open_coast_w;
+            let surf_zone = smoothstep(2.0, 12.0, dist_shore_m)
+                * (1.0 - smoothstep(18.0, 76.0, dist_shore_m));
+            let foam_grain = smoothstep(0.26, 0.84, n_med * 0.62 + n_fine * 0.38 * fine_vis + 0.14);
+            let roller = pow(0.5 + 0.5 * sin(roller_phase), 4.0) * surf_zone * foam_grain;
+            let swash = (1.0 - smoothstep(0.0, 10.0, dist_shore_m))
+                * smoothstep(0.18, 0.86, n_coarse * 0.65 + n_med * 0.35)
+                * 0.52;
+            let beach_foam = clamp((roller * 0.68 + swash) * beach_w * sdf_weight * surf_fade_dist, 0.0, 0.85);
 
-        foam_total = max(foam_total, max(beach_foam * 0.88, cliff_boil * 1.05));
-    }
+            // Steep sea-cliff whitewater boil (`cliff_steepness >= 0.35`, heightmap-driven).
+            let cliff_w = smoothstep(0.25, 0.55, cliff_steepness);
+            let surge_pulse = 0.55 + 0.45 * pow(0.5 + 0.5 * sin(t_s * 1.15 + n_coarse * TAU), 2.0);
+            let boil_zone = 1.0 - smoothstep(0.0, 38.0 + 32.0 * cliff_height_norm, dist_shore_m);
+            let cliff_boil = cliff_w * boil_zone * surge_pulse
+                * (0.45 + 0.55 * n_med)
+                * (0.6 + 0.4 * wave_exposure)
+                * sdf_weight
+                * surf_fade_dist;
 
-    // Hardware depth-based hull & coastal rock contact foam (`vert_depth_m < 1.2 m`).
-    if u.wind_depth.z > 0.5 && vert_depth_m < 1.35 && cam_dist_m < 8000.0 {
-        let contact_noise = value_noise(in.world_merc_m * 0.35 + vec2<f32>(u.world_origin_time.z * 0.4, 0.0));
-        let contact_foam = (1.0 - smoothstep(0.08, 1.25, vert_depth_m)) * (0.45 + 0.55 * contact_noise);
-        foam_total = max(foam_total, contact_foam * 0.78);
+            foam_total = max(foam_total, max(beach_foam, cliff_boil * 0.95));
+        }
     }
 
     let foam_lit = vec3<f32>(0.93, 0.96, 0.98) * (amb_col + sun_col * (0.35 + 0.65 * max(dot(up, L), 0.0)));
-    color = mix(color, foam_lit, clamp(foam_total, 0.0, 0.96));
+    color = mix(color, foam_lit, clamp(foam_total, 0.0, 0.94));
 
     // Aerial perspective haze matching the planetary horizon.
     let haze_t = clamp(1.0 - exp(-cam_dist_m * (0.000018 + u.wind_depth.w * 0.00005)), 0.0, 0.72);
     color = mix(color, u.sky_bottom_strength.rgb, haze_t);
 
-    // Smooth shoreline alpha feathering (reveals crystal-clear seabed tiles in shallow water).
-    let depth_alpha = select(1.0, smoothstep(0.03, 0.55, vert_depth_m), u.wind_depth.z > 0.5);
-    let mask_alpha = smoothstep(0.025, 0.32, water_mask);
-    let alpha = clamp(max(depth_alpha, foam_total * 0.95) * mask_alpha * u.ambient_opacity.w * u.sky_top_fade.w, 0.0, 1.0);
+    // Smooth anti-aliased shoreline feathering without punching holes over flat 0.0 m open sea.
+    let mask_alpha = smoothstep(0.02, 0.36, water_mask);
+    let alpha = clamp(mask_alpha * u.ambient_opacity.w * u.sky_top_fade.w, 0.0, 1.0);
     if alpha < 0.01 {
         discard;
     }
@@ -1150,7 +1283,85 @@ struct UploadedAuxTex {
 }
 
 /// GPU Compute 3-Cascade Stockham FFT Ocean + Radial CDLOD Surface pass.
+///
+/// All `wgpu` buffers, textures, bind groups, and pipelines are partitioned by
+/// [`strata_render::GpuDeviceKey`] so rendering the same `RetainedScene3D` across multiple
+/// `Wgpu3DRenderer` devices (main swapchain, offscreen screenshots, PDF export, secondary
+/// windows) never mixes cross-device handles or leaks dropped ephemeral devices.
 pub struct GpuOceanPass {
+    devices: DeviceResourceCache<OceanDeviceState>,
+}
+
+impl Default for GpuOceanPass {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuOceanPass {
+    pub fn new() -> Self {
+        Self {
+            devices: DeviceResourceCache::new(),
+        }
+    }
+
+    /// Number of currently cached per-device GPU resource sets.
+    #[inline]
+    pub fn cached_device_count(&self) -> usize {
+        self.devices.len()
+    }
+
+    /// Returns `true` if at least one active device has initialized its FFT wave spectrum.
+    #[inline]
+    pub fn has_initialized_spectrum(&self) -> bool {
+        self.devices.values().any(|d| d.spectrum_initialized)
+    }
+
+    /// Runs the 3-cascade Stockham FFT compute pipeline and updates Toksvig mipmaps.
+    pub fn encode_compute(
+        &mut self,
+        ctx: &GpuExtensionFrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &OceanGpuFrameInput,
+    ) {
+        if !input.enabled || input.map_2d_morph >= 0.92 {
+            self.devices.prune_dead();
+            return;
+        }
+        let eye_r = (ctx.camera.eye_ecef[0].powi(2)
+            + ctx.camera.eye_ecef[1].powi(2)
+            + ctx.camera.eye_ecef[2].powi(2))
+        .sqrt();
+        let approx_alt_m = (eye_r - wgs84::A).max(0.0);
+        if approx_alt_m > 180_000.0 {
+            self.devices.prune_dead();
+            return;
+        }
+        let dev = self
+            .devices
+            .get_or_insert_with(&ctx.device_key, OceanDeviceState::new);
+        dev.encode_compute(ctx, encoder, input);
+    }
+
+    /// Draws the camera-centered radial CDLOD ocean surface inside `render_water`.
+    pub fn render_water(
+        &mut self,
+        ctx: &GpuExtensionFrameCtx<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+        input: &OceanGpuFrameInput,
+    ) {
+        if !input.enabled || input.map_2d_morph >= 0.92 {
+            self.devices.prune_dead();
+            return;
+        }
+        let Some(dev) = self.devices.get_mut(&ctx.device_key) else {
+            return;
+        };
+        dev.render_water(ctx, pass, input);
+    }
+}
+
+struct OceanDeviceState {
     compute_bgl: Option<wgpu::BindGroupLayout>,
     init_pipeline: Option<wgpu::ComputePipeline>,
     evolve_pipeline: Option<wgpu::ComputePipeline>,
@@ -1189,14 +1400,8 @@ pub struct GpuOceanPass {
     render_uniform_bytes: Vec<u8>,
 }
 
-impl Default for GpuOceanPass {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GpuOceanPass {
-    pub fn new() -> Self {
+impl OceanDeviceState {
+    fn new() -> Self {
         Self {
             compute_bgl: None,
             init_pipeline: None,
@@ -1591,6 +1796,16 @@ impl GpuOceanPass {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 9,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1643,8 +1858,8 @@ impl GpuOceanPass {
                     depth_compare: wgpu::CompareFunction::LessEqual,
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState {
-                        constant: -1,
-                        slope_scale: -0.5,
+                        constant: -2,
+                        slope_scale: -1.0,
                         clamp: 0.0,
                     },
                 }),
@@ -2037,14 +2252,31 @@ impl GpuOceanPass {
             ctx.camera.eye_ecef[1],
             ctx.camera.eye_ecef[2],
         );
-        let eye_geo = ecef_to_geodetic(eye);
-        let eye_alt_m = eye_geo.height_m.max(2.0);
-        let alt_fade = 1.0 - ((eye_alt_m - 60_000.0) / 110_000.0).clamp(0.0, 1.0) as f32;
+        let flat_t = input.flat_blend.max(input.map_2d_morph).clamp(0.0, 1.0) as f64;
+        let morph = stabilized_surface_morph(
+            input.focus,
+            flat_t,
+            input.map_2d_morph as f64,
+            input.projection,
+        );
+        let wave_scale = input.config.wave_scale.clamp(0.25, 4.0);
+        let cascade_lengths = [
+            OCEAN_CASCADE_LENGTHS_M[0] * wave_scale,
+            OCEAN_CASCADE_LENGTHS_M[1] * wave_scale,
+            OCEAN_CASCADE_LENGTHS_M[2] * wave_scale,
+        ];
+        let anchor = compute_ocean_anchor_frame(eye, morph, cascade_lengths);
+        let alt_fade = 1.0 - ((anchor.eye_alt_m - 60_000.0) / 110_000.0).clamp(0.0, 1.0) as f32;
         if alt_fade <= 0.005 {
             return;
         }
 
-        self.ensure_pipelines(ctx.device, ctx.color_format, ctx.depth_format, ctx.sample_count);
+        self.ensure_pipelines(
+            ctx.device,
+            ctx.color_format,
+            ctx.depth_format,
+            ctx.sample_count,
+        );
         let Some(ref res) = self.fft_res else {
             return;
         };
@@ -2052,7 +2284,7 @@ impl GpuOceanPass {
         // Upload live coastal SDF & coastal relief textures only on revision change.
         let mut has_sdf = 0.0f32;
         let mut has_relief = 0.0f32;
-        let mut sdf_center_geo = (eye_geo.lat_deg, eye_geo.lon_deg);
+        let mut sdf_center_geo = (anchor.snapped_lat, anchor.snapped_lon);
         let mut sdf_half_span_m = 2048.0f32;
 
         if let Some(ref snap) = input.coastal_sdf {
@@ -2074,7 +2306,7 @@ impl GpuOceanPass {
                 }
             }
         }
-        if input.elevation_enabled {
+        if input.elevation_enabled && input.config.coastal_shoaling {
             if let Some(ref rel) = input.coastal_relief {
                 if !rel.relief_rgba8.is_empty() {
                     Self::upload_rgba8_if_changed(
@@ -2092,40 +2324,13 @@ impl GpuOceanPass {
             }
         }
 
-        // Power-of-2 altitude scale so vertices snap cleanly to discrete world grid steps
-        // (zero vertex swimming during pan/zoom!).
-        let mesh_scale = (2.0f64)
-            .powf((eye_alt_m / 96.0).max(1.0).log2().floor().clamp(0.0, 5.0));
-        let snap_m = 8.0 * mesh_scale;
-        let anchor_lat_raw = eye_geo.lat_deg.clamp(-84.5, 84.5);
-        let anchor_lon_raw = wrap_longitude(eye_geo.lon_deg);
-        let lat_step_deg = (snap_m / wgs84::A).to_degrees().max(1e-7);
-        let snapped_lat = (anchor_lat_raw / lat_step_deg).round() * lat_step_deg;
-        let cos_lat = snapped_lat.to_radians().cos().abs().max(0.15);
-        let lon_step_deg = (lat_step_deg / cos_lat).max(1e-7);
-        let snapped_lon = wrap_longitude((anchor_lon_raw / lon_step_deg).round() * lon_step_deg);
-
-        let flat_t = input.flat_blend.max(input.map_2d_morph).clamp(0.0, 1.0) as f64;
-        let morph = stabilized_surface_morph(
-            input.focus,
-            flat_t,
-            input.map_2d_morph as f64,
-            input.projection,
-        );
-        let (origin_ecef, frame) =
-            project_morphed_point_and_frame(snapped_lat, snapped_lon, 0.0, morph);
+        let frame = anchor.frame;
+        let origin_ecef = anchor.origin_ecef;
         let origin_rel = [
             (origin_ecef.x - ctx.camera.eye_ecef[0]) as f32,
             (origin_ecef.y - ctx.camera.eye_ecef[1]) as f32,
             (origin_ecef.z - ctx.camera.eye_ecef[2]) as f32,
         ];
-
-        // World Mercator coordinates wrapped modulo LCM-friendly 38000 m so f32 UV stays ultra-crisp.
-        let lat_rad = snapped_lat.clamp(-84.9, 84.9).to_radians();
-        let lon_rad = snapped_lon.to_radians();
-        let wx = (wgs84::A * lon_rad).rem_euclid(380_000.0) as f32;
-        let wy = (wgs84::A * (std::f64::consts::FRAC_PI_4 + lat_rad * 0.5).tan().ln())
-            .rem_euclid(380_000.0) as f32;
 
         // SDF center offset relative to clipmap origin in local EN metres.
         let (sdf_e, sdf_n) = if has_sdf > 0.5 {
@@ -2155,33 +2360,93 @@ impl GpuOceanPass {
         };
 
         let inv_vp = invert_mat4_f64(ctx.camera.view_proj_rte);
-        let scale = input.config.wave_scale.clamp(0.25, 4.0);
         let rad = input.wind_angle_deg.to_radians();
+        let has_terrain_mask = if ctx.terrain_water_mask_view.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let coastal_shoaling_on = if input.config.coastal_shoaling {
+            1.0
+        } else {
+            0.0
+        };
 
         let ub = &mut self.render_uniform_bytes;
         ub.clear();
         push_mat4(ub, ctx.camera.view_proj_rte);
         push_mat4(ub, inv_vp);
-        push_vec4(ub, [origin_rel[0], origin_rel[1], origin_rel[2], mesh_scale as f32]);
         push_vec4(
             ub,
-            [frame.east.x as f32, frame.east.y as f32, frame.east.z as f32, wgs84::A as f32],
+            [
+                origin_rel[0],
+                origin_rel[1],
+                origin_rel[2],
+                anchor.mesh_scale as f32,
+            ],
         );
         push_vec4(
             ub,
-            [frame.north.x as f32, frame.north.y as f32, frame.north.z as f32, flat_t as f32],
+            [
+                frame.east.x as f32,
+                frame.east.y as f32,
+                frame.east.z as f32,
+                anchor.inv_rn,
+            ],
         );
         push_vec4(
             ub,
-            [frame.up.x as f32, frame.up.y as f32, frame.up.z as f32, input.map_2d_morph],
+            [
+                frame.north.x as f32,
+                frame.north.y as f32,
+                frame.north.z as f32,
+                flat_t as f32,
+            ],
         );
         push_vec4(
             ub,
-            [wx, wy, (input.sim_time_s % 86400.0) as f32, res.tier.cascades as f32],
+            [
+                frame.up.x as f32,
+                frame.up.y as f32,
+                frame.up.z as f32,
+                input.map_2d_morph,
+            ],
         );
         push_vec4(
             ub,
-            [ctx.camera.sun_dir[0], ctx.camera.sun_dir[1], ctx.camera.sun_dir[2], sun_elev],
+            [
+                anchor.uv0_origin[0],
+                anchor.uv0_origin[1],
+                anchor.uv1_origin[0],
+                anchor.uv1_origin[1],
+            ],
+        );
+        push_vec4(
+            ub,
+            [
+                anchor.uv2_origin[0],
+                anchor.uv2_origin[1],
+                anchor.inv_east_scale,
+                anchor.inv_north_scale,
+            ],
+        );
+        push_vec4(
+            ub,
+            [
+                (input.sim_time_s % 86400.0) as f32,
+                res.tier.cascades as f32,
+                anchor.inv_rm,
+                anchor.eye_alt_m as f32,
+            ],
+        );
+        push_vec4(
+            ub,
+            [
+                ctx.camera.sun_dir[0],
+                ctx.camera.sun_dir[1],
+                ctx.camera.sun_dir[2],
+                sun_elev,
+            ],
         );
         push_vec4(
             ub,
@@ -2204,7 +2469,12 @@ impl GpuOceanPass {
         push_vec4(ub, [sky_top[0], sky_top[1], sky_top[2], alt_fade]);
         push_vec4(
             ub,
-            [sky_bot[0], sky_bot[1], sky_bot[2], input.config.wave_strength.clamp(0.1, 3.0)],
+            [
+                sky_bot[0],
+                sky_bot[1],
+                sky_bot[2],
+                input.config.wave_strength.clamp(0.1, 3.0),
+            ],
         );
         push_vec4(
             ub,
@@ -2220,17 +2490,17 @@ impl GpuOceanPass {
             ub,
             [
                 input.config.shoaling_range_m.clamp(40.0, 2000.0),
-                snapped_lat as f32,
-                snapped_lon as f32,
+                anchor.snapped_lat as f32,
+                anchor.snapped_lon as f32,
                 has_relief,
             ],
         );
         push_vec4(
             ub,
             [
-                OCEAN_CASCADE_LENGTHS_M[0] * scale,
-                OCEAN_CASCADE_LENGTHS_M[1] * scale,
-                OCEAN_CASCADE_LENGTHS_M[2] * scale,
+                cascade_lengths[0],
+                cascade_lengths[1],
+                cascade_lengths[2],
                 input.wind_speed_mps.clamp(0.5, 42.0),
             ],
         );
@@ -2239,8 +2509,21 @@ impl GpuOceanPass {
             [
                 rad.sin(),
                 rad.cos(),
-                if ctx.scene_depth_view.is_some() { 1.0 } else { 0.0 },
+                if ctx.scene_depth_view.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
                 ctx.camera.weather_haze.clamp(0.0, 1.0),
+            ],
+        );
+        push_vec4(
+            ub,
+            [
+                has_terrain_mask,
+                coastal_shoaling_on,
+                anchor.east_m_per_dlon,
+                0.0,
             ],
         );
 
@@ -2262,6 +2545,7 @@ impl GpuOceanPass {
             .map(|t| &t.view)
             .unwrap_or(fb_rgba_view);
         let depth_view = ctx.scene_depth_view.unwrap_or(fb_depth_view);
+        let terrain_mask_view = ctx.terrain_water_mask_view.unwrap_or(fb_rgba_view);
 
         let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("strata_earth_ocean_render_bg"),
@@ -2303,11 +2587,12 @@ impl GpuOceanPass {
                     binding: 8,
                     resource: wgpu::BindingResource::TextureView(depth_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(terrain_mask_view),
+                },
             ],
         });
-
-        let _ = LocalFrame::at(snapped_lat, snapped_lon);
-        let _ = geodetic_to_ecef(Geodetic::new(snapped_lat, snapped_lon, 0.0));
 
         pass.set_pipeline(self.render_pipeline.as_ref().unwrap());
         pass.set_bind_group(0, &bg, &[]);
@@ -2411,7 +2696,7 @@ mod tests {
             return;
         };
         let focus = Geodetic::new(37.75, -122.65, 0.0);
-        let eye = geodetic_to_ecef(Geodetic::new(37.75, -122.65, 450.0));
+        let eye = crate::geodesy::geodetic_to_ecef(Geodetic::new(37.75, -122.65, 450.0));
         let mut cam = RetainedCameraUniforms::default();
         cam.eye_ecef = [eye.x, eye.y, eye.z];
         cam.sun_dir = [0.4, 0.5, 0.76];
@@ -2450,6 +2735,111 @@ mod tests {
             .render_offscreen(&s3d, 64, 64, true, true)
             .expect("ocean compute + render_water pass must execute cleanly");
         assert_eq!(rgba.len(), 64 * 64 * 4);
-        assert!(ext.lock().unwrap().pass.spectrum_initialized);
+        assert!(ext.lock().unwrap().pass.has_initialized_spectrum());
+    }
+
+    #[test]
+    fn ocean_wave_uvs_are_strictly_world_locked_under_pan_orbit_and_zoom() {
+        let cascades = OCEAN_CASCADE_LENGTHS_M;
+        let eval_uvs = |anchor: OceanAnchorFrame, p_world: strata_render::camera64::DVec3| -> [[f32; 2]; 3] {
+            let rel = p_world.sub(anchor.origin_ecef);
+            let en_x = rel.dot(anchor.frame.east) as f32;
+            let en_y = rel.dot(anchor.frame.north) as f32;
+            let merc_x = en_x * anchor.inv_east_scale;
+            let merc_y = en_y * anchor.inv_north_scale;
+            [
+                [
+                    (anchor.uv0_origin[0] + merc_x / cascades[0]).rem_euclid(1.0),
+                    (anchor.uv0_origin[1] + merc_y / cascades[0]).rem_euclid(1.0),
+                ],
+                [
+                    (anchor.uv1_origin[0] + merc_x / cascades[1]).rem_euclid(1.0),
+                    (anchor.uv1_origin[1] + merc_y / cascades[1]).rem_euclid(1.0),
+                ],
+                [
+                    (anchor.uv2_origin[0] + merc_x / cascades[2]).rem_euclid(1.0),
+                    (anchor.uv2_origin[1] + merc_y / cascades[2]).rem_euclid(1.0),
+                ],
+            ]
+        };
+        let wrap_diff = |a: f32, b: f32| -> f32 {
+            let d = (a - b).rem_euclid(1.0);
+            d.min(1.0 - d)
+        };
+
+        for lat in [0.0f64, 45.0, 64.0] {
+            for flat_t in [0.0f64, 1.0] {
+                let focus = Geodetic::new(lat, -22.5, 0.0);
+                let morph = stabilized_surface_morph(focus, flat_t, 0.0, TileProjection::WebMercator);
+                // Fixed target point on the ocean surface near focus.
+                let (p_world, _) = project_morphed_point_and_frame(lat + 0.0012, -22.5 + 0.0018, 0.0, morph);
+
+                let (base_ecef, base_frame) = project_morphed_point_and_frame(lat, -22.5, 0.0, morph);
+                let base_eye = base_ecef.add(base_frame.up.scale(120.0));
+                let base_uvs = eval_uvs(compute_ocean_anchor_frame(base_eye, morph, cascades), p_world);
+
+                // Orbit 360°, pan E/W/N/S, and zoom across mesh_scale boundaries (40 m -> 300 m -> 2400 m).
+                let test_eyes = [
+                    base_ecef.add(base_frame.east.scale(237.0)).add(base_frame.up.scale(120.0)),
+                    base_ecef.add(base_frame.north.scale(419.0)).add(base_frame.up.scale(120.0)),
+                    base_ecef.add(base_frame.up.scale(40.0)),
+                    base_ecef.add(base_frame.up.scale(320.0)),
+                    base_ecef.add(base_frame.up.scale(2400.0)),
+                    base_ecef
+                        .add(base_frame.east.scale(500.0))
+                        .add(base_frame.north.scale(-300.0))
+                        .add(base_frame.up.scale(180.0)),
+                    base_ecef
+                        .add(base_frame.east.scale(-420.0))
+                        .add(base_frame.north.scale(-350.0))
+                        .add(base_frame.up.scale(180.0)),
+                ];
+                let tol = if flat_t >= 0.99 { 0.01 } else { 0.025 };
+                for (i, eye) in test_eyes.into_iter().enumerate() {
+                    let uvs = eval_uvs(compute_ocean_anchor_frame(eye, morph, cascades), p_world);
+                    for c in 0..3 {
+                        let du = wrap_diff(base_uvs[c][0], uvs[c][0]);
+                        let dv = wrap_diff(base_uvs[c][1], uvs[c][1]);
+                        assert!(
+                            du < tol && dv < tol,
+                            "wave UV drifted at lat={lat}, flat_t={flat_t}, case={i}, cascade={c}: du={du}, dv={dv} (tol={tol})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wgs84_principal_curvature_matches_ellipsoid_over_50km() {
+        for lat in [0.0f64, 45.0, 65.0] {
+            let focus = Geodetic::new(lat, 10.0, 0.0);
+            let morph = stabilized_surface_morph(focus, 0.0, 0.0, TileProjection::WebMercator);
+            let eye = crate::geodesy::geodetic_to_ecef(Geodetic::new(lat, 10.0, 500.0));
+            let anchor = compute_ocean_anchor_frame(eye, morph, OCEAN_CASCADE_LENGTHS_M);
+
+            // Sample points 40 km North and 40 km East of origin on the true WGS84 ellipsoid.
+            let dlat = (40_000.0 / wgs84::A).to_degrees();
+            let dlon = (40_000.0 / (wgs84::A * anchor.snapped_lat.to_radians().cos())).to_degrees();
+            for (plat, plon) in [
+                (anchor.snapped_lat + dlat, anchor.snapped_lon),
+                (anchor.snapped_lat, anchor.snapped_lon + dlon),
+            ] {
+                let p_true = crate::geodesy::geodetic_to_ecef(Geodetic::new(plat, plon, 0.0));
+                let rel = p_true.sub(anchor.origin_ecef);
+                let en_x = rel.dot(anchor.frame.east) as f32;
+                let en_y = rel.dot(anchor.frame.north) as f32;
+                let true_drop = rel.dot(anchor.frame.up) as f32;
+
+                let ex = en_x * anchor.inv_rn;
+                let ny = en_y * anchor.inv_rm;
+                let u_curv = ex * ex + ny * ny;
+                let approx_drop = -0.5 * (en_x * ex + en_y * ny) * (1.0 + 0.25 * u_curv);
+                assert!(
+                    (true_drop - approx_drop).abs() < 0.08,
+                    "WGS84 curvature error at lat={lat}: true={true_drop}, approx={approx_drop}"
+                );
+            }
+        }
     }
 }

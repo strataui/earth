@@ -19,6 +19,7 @@ use strata_render::wgpu;
 
 use crate::geodesy::{ecef_to_geodetic, LocalFrame};
 use crate::gltf::{parse_glb_submeshes, WeatherMesh};
+use crate::gpu_extension::DeviceResourceCache;
 
 /// Number of azimuth views baked around each ship (`0°, 45°, ..., 315°`).
 pub const IMPOSTOR_AZIMUTH_SLICES: u32 = 8;
@@ -576,7 +577,54 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 "#;
 
 /// 1-draw-call GPU instanced far-ship impostor + Kelvin wake pass.
+///
+/// All `wgpu` buffers, textures, samplers, bind groups, and pipelines are partitioned by
+/// [`strata_render::GpuDeviceKey`] so multi-device rendering never mixes cross-device handles.
 pub struct GpuShipImpostorPass {
+    devices: DeviceResourceCache<ShipImpostorDeviceState>,
+}
+
+impl Default for GpuShipImpostorPass {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuShipImpostorPass {
+    pub fn new() -> Self {
+        Self {
+            devices: DeviceResourceCache::new(),
+        }
+    }
+
+    /// Number of currently cached per-device GPU resource sets.
+    #[inline]
+    pub fn cached_device_count(&self) -> usize {
+        self.devices.len()
+    }
+
+    /// Renders up to 250 far-tier ship impostors + Kelvin stern wakes in 1 instanced draw call.
+    pub fn render_transparent(
+        &mut self,
+        ctx: &GpuExtensionFrameCtx<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+        input: &ShipImpostorFrameInput,
+    ) {
+        if input.instances.is_empty()
+            || input.map_2d_morph >= 0.85
+            || input.atlas.as_ref().is_none_or(|a| a.model_count == 0)
+        {
+            self.devices.prune_dead();
+            return;
+        }
+        let dev = self
+            .devices
+            .get_or_insert_with(&ctx.device_key, ShipImpostorDeviceState::new);
+        dev.render_transparent(ctx, pass, input);
+    }
+}
+
+struct ShipImpostorDeviceState {
     bgl: Option<wgpu::BindGroupLayout>,
     pipeline: Option<wgpu::RenderPipeline>,
     color_format: Option<wgpu::TextureFormat>,
@@ -592,14 +640,8 @@ pub struct GpuShipImpostorPass {
     uniform_bytes: Vec<u8>,
 }
 
-impl Default for GpuShipImpostorPass {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GpuShipImpostorPass {
-    pub fn new() -> Self {
+impl ShipImpostorDeviceState {
+    fn new() -> Self {
         Self {
             bgl: None,
             pipeline: None,

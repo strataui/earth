@@ -153,12 +153,14 @@ pub use scene::{horizontal_fov_deg, vertical_fov_deg};
 pub use tiles::{
     decode_png_to_rgba, decode_terrain_rgb, decode_terrarium, format_slippy_url, format_tile_url,
     is_unavailable_placeholder_tile, stitch_elevation_with_neighbors,
-    synthesize_elevation_from_neighbors, tile_key_to_quadkey, tile_sampler, DirectoryTileSource,
-    ElevationEncoding, HttpTransport, LruTileCache, LruTileCacheSource, MemoryTileSource,
-    MockHttpTransport, NeighborElevationEdges, NetworkTileSource, NetworkTileStats,
-    StandardHttpTransport, TextureSlot, TileElevation, TileElevationPreset, TileError, TileImage,
-    TileProviderConfig, TileProviderPreset, TileRegistry, TileSource, DEFAULT_MAX_CACHE_BYTES,
-    fetch_kind_weight, ELEVATION_LANE_WORKERS,
+    synthesize_elevation_from_neighbors, tile_key_to_quadkey, tile_sampler, CompletedTileFetch,
+    DirectoryTileSource, ElevationEncoding, HttpTransport, InFlightTileFetch, LruTileCache,
+    LruTileCacheSource, MemoryTileSource, MockHttpTransport, NeighborElevationEdges,
+    NetworkTileSource, NetworkTileStats, QueuedTileFetch, StandardHttpTransport, TextureSlot,
+    TileElevation, TileElevationPreset, TileError, TileFetchDebugSnapshot, TileFetchKind,
+    TileFetchMonitor, TileFetchOutcome, TileImage, TileProviderConfig, TileProviderPreset,
+    TileRegistry, TileSource, TileWorkerLane, DEFAULT_MAX_CACHE_BYTES, ELEVATION_LANE_WORKERS,
+    FETCH_WORKER_COUNT, IMAGERY_LANE_WORKERS, fetch_kind_weight,
 };
 pub use weather_api::{
     parse_open_meteo_weather_json, BaseWeatherConfig, FnWeatherProvider, OpenMeteoWeatherProvider,
@@ -176,7 +178,8 @@ pub use widget::{
     EarthOverlayContext, EarthOverlayPlugin, EarthView, EarthViewState, CLICK_MAX_TRAVEL_PX,
 };
 pub use worker::{
-    EarthTileWorker, EarthViewport, EarthViewportStats, RetainedBuildStats, RetainedTerrainBuilder,
+    EarthFetchDebugSnapshot, EarthTileWorker, EarthViewport, EarthViewportStats,
+    RetainedBuildStats, RetainedTerrainBuilder, TerrainBuildDebugSummary,
 };
 pub use strata_style::types::Color;
 pub use world::{

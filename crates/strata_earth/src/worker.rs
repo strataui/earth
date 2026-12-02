@@ -135,7 +135,12 @@ fn elevation_range(elev: Option<&TileElevation>) -> f64 {
     };
     let mut min_h = f32::MAX;
     let mut max_h = f32::MIN;
-    for &h in &grid.heights_m {
+    for &raw_h in &grid.heights_m {
+        let h = if raw_h.is_finite() && raw_h > 0.0 {
+            raw_h
+        } else {
+            0.0
+        };
         if h < min_h {
             min_h = h;
         }
@@ -159,6 +164,30 @@ pub struct RetainedBuildStats {
     pub texture_cache_hits: usize,
     pub texture_cache_misses: usize,
     pub ancestor_fallbacks: usize,
+}
+
+/// Per-frame terrain tile resolution summary exposed by [`EarthFetchDebugSnapshot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TerrainBuildDebugSummary {
+    pub visible_tiles: usize,
+    pub visible_min_z: u8,
+    pub visible_max_z: u8,
+    pub exact_imagery_tiles: usize,
+    pub fallback_imagery_tiles: usize,
+    pub missing_imagery_tiles: usize,
+    pub elevation_enabled: bool,
+    pub exact_elevation_tiles: usize,
+    pub fallback_elevation_tiles: usize,
+    pub missing_elevation_tiles: usize,
+    pub last_build_ms: f32,
+    pub worker_builds: u64,
+}
+
+/// Combined live terrain-resolution and streaming-fetch debug snapshot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EarthFetchDebugSnapshot {
+    pub terrain: TerrainBuildDebugSummary,
+    pub network: Option<crate::tiles::TileFetchDebugSnapshot>,
 }
 
 #[inline]
@@ -325,7 +354,7 @@ impl GroundElevSnapshot {
             if let Some(&idx) = self.index.get(&TileKey::new(level, tx, ty)) {
                 let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
                 let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
-                return self.patches[idx].2.sample_bilinear(u, v) as f64;
+                return self.patches[idx].2.sample_surface_bilinear(u, v) as f64;
             }
             // Exact tile-edge boundary fallback matching inclusive `[0.0..=1.0]` UV membership.
             let on_x_edge = tx > 0 && (fx - tx as f64) == 0.0;
@@ -333,13 +362,13 @@ impl GroundElevSnapshot {
             if on_x_edge {
                 if let Some(&idx) = self.index.get(&TileKey::new(level, tx - 1, ty)) {
                     let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
-                    return self.patches[idx].2.sample_bilinear(1.0, v) as f64;
+                    return self.patches[idx].2.sample_surface_bilinear(1.0, v) as f64;
                 }
             }
             if on_y_edge {
                 if let Some(&idx) = self.index.get(&TileKey::new(level, tx, ty - 1)) {
                     let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
-                    return self.patches[idx].2.sample_bilinear(u, 1.0) as f64;
+                    return self.patches[idx].2.sample_surface_bilinear(u, 1.0) as f64;
                 }
             }
         }
@@ -447,7 +476,7 @@ fn sample_leaf_elev_grid(
         for col in 0..n {
             let tu = col as f32 / denom;
             let su = u0 + (u1 - u0) * tu;
-            out.push(e.sample_bilinear(su, sv));
+            out.push(e.sample_surface_bilinear(su, sv));
         }
     }
     out
@@ -619,6 +648,7 @@ pub struct RetainedTerrainBuilder {
     last_sat_rev: u64,
     last_skybox_rev: u64,
     cached_env: Option<((u64, u64), Arc<RetainedEnvironmentAssets>)>,
+    last_build_debug: TerrainBuildDebugSummary,
 }
 
 static NEXT_BUILDER_TEX_ID_BLOCK: AtomicU64 = AtomicU64::new(1);
@@ -715,7 +745,13 @@ impl RetainedTerrainBuilder {
             last_sat_rev: 0,
             last_skybox_rev: 0,
             cached_env: None,
+            last_build_debug: TerrainBuildDebugSummary::default(),
         }
+    }
+
+    #[inline]
+    pub fn last_build_debug(&self) -> TerrainBuildDebugSummary {
+        self.last_build_debug
     }
 
     #[inline]
@@ -1426,7 +1462,7 @@ impl RetainedTerrainBuilder {
                 let q_idx = (qy << 1) | qx;
                 let h = kids[q_idx]
                     .as_ref()
-                    .map(|k| k.sample_bilinear(cu, cv))
+                    .map(|k| k.sample_surface_bilinear(cu, cv))
                     .unwrap_or(0.0);
                 heights_m.push(h);
             }
@@ -1615,12 +1651,12 @@ fn sample_child_hierarchy_uv(
             if let Some(w) = working.get(&child) {
                 if w.elev_tile == child && (allow_synthesized || !w.is_synthesized) {
                     if let Some(ref e) = w.elev {
-                        return Some(e.sample_bilinear(cu, cv));
+                        return Some(e.sample_surface_bilinear(cu, cv));
                     }
                 }
             }
             if let Some(e) = peek_source_or_cached_elev(child, peek_cache, cached_arcs, source) {
-                return Some(e.sample_bilinear(cu, cv));
+                return Some(e.sample_surface_bilinear(cu, cv));
             }
         }
         if depth > 0 {
@@ -1663,15 +1699,15 @@ fn sample_tile_uv_from_hierarchy(
             if w.elev_tile.level >= min_level && (allow_synthesized || !w.is_synthesized) {
                 if let Some(ref e) = w.elev {
                     if w.elev_tile == nk {
-                        return Some(e.sample_bilinear(u, v));
+                        return Some(e.sample_surface_bilinear(u, v));
                     }
                     let (u0, v0, u1, v1) = tile_sub_uv_in_ancestor(nk, w.elev_tile);
-                    return Some(e.sample_bilinear(u0 + (u1 - u0) * u, v0 + (v1 - v0) * v));
+                    return Some(e.sample_surface_bilinear(u0 + (u1 - u0) * u, v0 + (v1 - v0) * v));
                 }
             }
         }
         if let Some(e) = peek_source_or_cached_elev(nk, peek_cache, cached_arcs, source) {
-            return Some(e.sample_bilinear(u, v));
+            return Some(e.sample_surface_bilinear(u, v));
         }
     }
 
@@ -1703,13 +1739,13 @@ fn sample_tile_uv_from_hierarchy(
             if w.elev_tile == a && (allow_synthesized || !w.is_synthesized) {
                 if let Some(ref e) = w.elev {
                     let (u0, v0, u1, v1) = tile_sub_uv_in_ancestor(nk, a);
-                    return Some(e.sample_bilinear(u0 + (u1 - u0) * u, v0 + (v1 - v0) * v));
+                    return Some(e.sample_surface_bilinear(u0 + (u1 - u0) * u, v0 + (v1 - v0) * v));
                 }
             }
         }
         if let Some(e) = peek_source_or_cached_elev(a, peek_cache, cached_arcs, source) {
             let (u0, v0, u1, v1) = tile_sub_uv_in_ancestor(nk, a);
-            return Some(e.sample_bilinear(u0 + (u1 - u0) * u, v0 + (v1 - v0) * v));
+            return Some(e.sample_surface_bilinear(u0 + (u1 - u0) * u, v0 + (v1 - v0) * v));
         }
         anc = a.parent();
     }
@@ -1753,7 +1789,7 @@ fn sample_neighbor_edges_for_leaf(
                     let t = i as f32 / denom;
                     let u = fixed_u.unwrap_or(t);
                     let v = fixed_v.unwrap_or(t);
-                    base.sample_bilinear(u0 + (u1 - u0) * u, v0 + (v1 - v0) * v)
+                    base.sample_surface_bilinear(u0 + (u1 - u0) * u, v0 + (v1 - v0) * v)
                 })
                 .collect(),
         )
@@ -2069,6 +2105,12 @@ impl RetainedTerrainBuilder {
         let (tex_id, tex_rev, uv_rect, tint) = if let Some((resolved_key, tid, trev, rect, tex)) =
             self.resolve_imagery_or_ancestor(imagery_tile, source, max_tile_level, stats)
         {
+            let target_level = imagery_tile.level.min(max_tile_level);
+            if resolved_key.level >= target_level {
+                self.last_build_debug.exact_imagery_tiles += 1;
+            } else {
+                self.last_build_debug.fallback_imagery_tiles += 1;
+            }
             loaded_imagery
                 .entry(resolved_key)
                 .or_insert_with(|| Arc::clone(&tex));
@@ -2077,6 +2119,7 @@ impl RetainedTerrainBuilder {
             }
             (Some(tid), trev, rect, [1.0, 1.0, 1.0, 1.0])
         } else {
+            self.last_build_debug.missing_imagery_tiles += 1;
             (None, 0, [0.0, 0.0, 1.0, 1.0], fallback_tint)
         };
         let (night_texture_id, night_texture_revision, night_uv_rect) = self
@@ -2281,7 +2324,12 @@ impl RetainedTerrainBuilder {
         allow_ancestor_mesh_fallback: bool,
         idle_factor: f32,
     ) -> (Arc<RetainedTerrainFrame>, RetainedBuildStats) {
+        let build_start = Instant::now();
         self.frame_counter = self.frame_counter.wrapping_add(1);
+        self.last_build_debug = TerrainBuildDebugSummary {
+            elevation_enabled: input.elevation_enabled,
+            ..Default::default()
+        };
         self.last_plugin_rev = self.plugins.revision();
         self.last_ocean_waves = input.ocean_waves.clone();
         source.begin_frame(input.camera.focus, input.camera.altitude_m());
@@ -2510,8 +2558,14 @@ impl RetainedTerrainBuilder {
 
                     if elev_arc.is_none() {
                         any_missing_elev = true;
-                    } else if !is_exact && elev_tile.level < leaf.level {
-                        any_coarse_elev = true;
+                        self.last_build_debug.missing_elevation_tiles += 1;
+                    } else if is_exact {
+                        self.last_build_debug.exact_elevation_tiles += 1;
+                    } else {
+                        if elev_tile.level < leaf.level {
+                            any_coarse_elev = true;
+                        }
+                        self.last_build_debug.fallback_elevation_tiles += 1;
                     }
 
                     working_elevs.insert(
@@ -3451,6 +3505,18 @@ impl RetainedTerrainBuilder {
         };
 
         stats.visible_tiles = instances_out.len();
+        self.last_build_debug.visible_tiles = instances_out.len();
+        if !visible_leaves.is_empty() {
+            let mut min_z = u8::MAX;
+            let mut max_z = 0u8;
+            for leaf in &visible_leaves {
+                min_z = min_z.min(leaf.level);
+                max_z = max_z.max(leaf.level);
+            }
+            self.last_build_debug.visible_min_z = min_z;
+            self.last_build_debug.visible_max_z = max_z;
+        }
+        self.last_build_debug.last_build_ms = build_start.elapsed().as_secs_f32() * 1000.0;
         (
             Arc::new(RetainedTerrainFrame {
                 camera,
@@ -3819,6 +3885,7 @@ struct WorkerShared {
     aux_gen: u64,
     shutdown: bool,
     stats: EarthViewportStats,
+    last_build_debug: TerrainBuildDebugSummary,
 }
 
 /// Asynchronous statistics exposed by [`EarthTileWorker`] and [`EarthViewport`].
@@ -3841,6 +3908,7 @@ pub struct EarthTileWorker {
     surface_distance_store: Arc<crate::ocean::CoastalSdfStore>,
     surface_distance_enabled: Arc<AtomicBool>,
     last_buildings_mesh: Arc<RwLock<Option<RetainedDynamicMesh>>>,
+    fetch_monitor: Arc<RwLock<Option<Arc<crate::tiles::TileFetchMonitor>>>>,
     dynamic_mesh_id_base: u64,
     thread: Option<JoinHandle<()>>,
     next_seq: u64,
@@ -3889,6 +3957,7 @@ impl EarthTileWorker {
                 aux_gen: 0,
                 shutdown: false,
                 stats: EarthViewportStats::default(),
+                last_build_debug: TerrainBuildDebugSummary::default(),
             }),
             Condvar::new(),
         ));
@@ -3897,6 +3966,7 @@ impl EarthTileWorker {
         let surface_distance_store = Arc::new(crate::ocean::CoastalSdfStore::default());
         let surface_distance_enabled = Arc::new(AtomicBool::new(false));
         let last_buildings_mesh = Arc::new(RwLock::new(None));
+        let fetch_monitor = Arc::new(RwLock::new(source.fetch_monitor()));
         let dynamic_mesh_id_base =
             NEXT_BUILDER_DYN_MESH_ID_BLOCK.fetch_add(16, Ordering::Relaxed);
         let shared_bg = Arc::clone(&shared);
@@ -3906,6 +3976,7 @@ impl EarthTileWorker {
         let surface_distance_store_bg = Arc::clone(&surface_distance_store);
         let surface_distance_enabled_bg = Arc::clone(&surface_distance_enabled);
         let last_buildings_bg = Arc::clone(&last_buildings_mesh);
+        let fetch_monitor_bg = Arc::clone(&fetch_monitor);
         let world_bg = Arc::clone(&world);
         let env_wakeup_outer = wakeup.clone();
         let env_wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -4008,6 +4079,9 @@ impl EarthTileWorker {
 
                     if let Some(mut new_src) = source_update {
                         new_src.set_tile_ready_callback(Some(Arc::clone(&tile_wakeup)));
+                        if let Ok(mut mon) = fetch_monitor_bg.write() {
+                            *mon = new_src.fetch_monitor();
+                        }
                         source = new_src;
                         builder.clear_provider_caches(true);
                     } else if let Some((cfg, clear_elev)) = provider_update {
@@ -4034,6 +4108,7 @@ impl EarthTileWorker {
                         true,
                         idle_factor,
                     );
+                    let mut build_debug = builder.last_build_debug();
                     Arc::make_mut(&mut frame).geo_revision = start_geo_rev;
                     if last_canonical_2d.is_some_and(|prev| prev != is_canon_2d) {
                         retained.update_terrain_with_camera_preserving_overlays(frame);
@@ -4053,6 +4128,8 @@ impl EarthTileWorker {
                         guard.stats.mesh_cache_misses += build_stats.mesh_cache_misses as u64;
                         guard.stats.last_visible_tiles = build_stats.visible_tiles;
                         guard.stats.ancestor_fallbacks += build_stats.ancestor_fallbacks;
+                        build_debug.worker_builds = guard.stats.worker_builds;
+                        guard.last_build_debug = build_debug;
                         completed_bg.store(seq, Ordering::Release);
                         cv.notify_all();
                     }
@@ -4068,6 +4145,7 @@ impl EarthTileWorker {
             surface_distance_store,
             surface_distance_enabled,
             last_buildings_mesh,
+            fetch_monitor,
             dynamic_mesh_id_base,
             thread: Some(handle),
             next_seq: 0,
@@ -4243,6 +4321,28 @@ impl EarthTileWorker {
     pub fn stats(&self) -> EarthViewportStats {
         self.shared.0.lock().map(|g| g.stats).unwrap_or_default()
     }
+
+    /// Captures a live terrain-resolution and streaming-fetch debug snapshot without blocking
+    /// on in-flight HTTP transfers or terrain worker builds.
+    pub fn fetch_debug_snapshot(
+        &self,
+        max_queued: usize,
+        max_recent: usize,
+    ) -> EarthFetchDebugSnapshot {
+        let terrain = self
+            .shared
+            .0
+            .lock()
+            .map(|g| g.last_build_debug)
+            .unwrap_or_default();
+        let monitor = self
+            .fetch_monitor
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let network = monitor.map(|m| m.snapshot(max_queued, max_recent));
+        EarthFetchDebugSnapshot { terrain, network }
+    }
 }
 
 impl Drop for EarthTileWorker {
@@ -4316,7 +4416,11 @@ impl EarthViewport {
         let c = &input.camera;
         mix((c.focus.lat_deg * 1e6).round() as i64 as u64);
         mix((c.focus.lon_deg * 1e6).round() as i64 as u64);
-        mix((c.focus.height_m * 100.0).round() as i64 as u64);
+        // Intentionally omit `c.focus.height_m`: when Idle Hi-Res streams finer DEM tiles under
+        // a stationary camera, focus ground elevation refines by a few metres while the user's
+        // geographic focus, range, heading, tilt, and FOV are unchanged. Hashing `focus.height_m`
+        // caused a 1 Hz feedback loop that repeatedly reset `idle_stage` back to 0 and cancelled
+        // queued refinement tiles.
         for v in c.eye_offset_m {
             mix((v * 100.0).round() as i64 as u64);
         }
@@ -4500,19 +4604,32 @@ impl EarthViewport {
 
     fn sync_gpu_extension_state(&self, ws: Option<WeatherSnapshot>) {
         let ll = self.input.low_level_state();
-        let ocean_plugin_enabled = self
+        let (ocean_cfg, ocean_active) = self
             .plugins
-            .with_plugin::<OceanWavesPlugin, _>(OceanWavesPlugin::ID, |p| p.is_enabled())
-            .unwrap_or(self.input.ocean_waves.enabled);
-        let ocean_on =
-            self.input.layers.terrain && (self.input.ocean_waves.enabled || ocean_plugin_enabled);
-        let (wind_speed_mps, wind_angle_deg) = if let Some(w) = ws {
-            (w.wind.speed_mps, w.wind.angle_deg)
+            .with_plugin::<OceanWavesPlugin, _>(OceanWavesPlugin::ID, |p| {
+                let cfg = p
+                    .config_override
+                    .as_ref()
+                    .unwrap_or(&self.input.ocean_waves)
+                    .clone();
+                let active = p.is_enabled() && cfg.enabled;
+                (cfg, active)
+            })
+            .unwrap_or_else(|| {
+                (
+                    self.input.ocean_waves.clone(),
+                    self.input.ocean_waves.enabled,
+                )
+            });
+        let ocean_on = self.input.layers.terrain && ocean_active;
+        let (wind_speed_mps, wind_angle_deg) = if ocean_cfg.sync_with_weather {
+            if let Some(w) = ws {
+                (w.wind.speed_mps, w.wind.angle_deg)
+            } else {
+                (ocean_cfg.wind_speed_mps, ocean_cfg.wind_angle_deg)
+            }
         } else {
-            (
-                self.input.ocean_waves.wind_speed_mps,
-                self.input.ocean_waves.wind_angle_deg,
-            )
+            (ocean_cfg.wind_speed_mps, ocean_cfg.wind_angle_deg)
         };
         let sdf_snap = self.worker.coastal_sdf_snapshot();
         let relief_snap = sdf_snap.as_ref().and_then(|s| s.relief.clone());
@@ -4531,7 +4648,7 @@ impl EarthViewport {
             g.ocean = crate::gpu_ocean::OceanGpuFrameInput {
                 enabled: ocean_on,
                 quality: self.input.quality_preset(),
-                config: self.input.ocean_waves.clone(),
+                config: ocean_cfg,
                 wind_speed_mps,
                 wind_angle_deg,
                 sim_time_s: self.world_sync_time_s + self.input.weather.weather_time_s,
@@ -5585,8 +5702,12 @@ impl EarthViewport {
             .update_camera_and_geo_objects(cam_u, assets, instances);
     }
 
-    /// Updates camera and optional explicit ECEF camera-up hint in O(1).
-    pub fn update_camera_with_up(
+    /// Updates camera and optional explicit ECEF camera-up hint in O(1) on the GPU without
+    /// resetting idle high-resolution refinement or queuing a full terrain LOD rebuild.
+    ///
+    /// Used for passive focus-ground-elevation settling when finer DEM tiles stream in under
+    /// a stationary camera.
+    pub(crate) fn update_camera_gpu_only_with_up(
         &mut self,
         camera: &EarthCamera,
         camera_up_ecef: Option<[f64; 3]>,
@@ -5670,6 +5791,17 @@ impl EarthViewport {
             let cam_u = self.camera_uniforms_with_weather(ws);
             self.retained.update_camera(cam_u);
         }
+    }
+
+    /// Updates camera and optional explicit ECEF camera-up hint in O(1).
+    pub fn update_camera_with_up(
+        &mut self,
+        camera: &EarthCamera,
+        camera_up_ecef: Option<[f64; 3]>,
+        viewport_w: f64,
+        viewport_h: f64,
+    ) {
+        self.update_camera_gpu_only_with_up(camera, camera_up_ecef, viewport_w, viewport_h);
         let pose_sig = Self::camera_pose_signature(&self.input);
         if pose_sig != self.last_camera_pose_sig {
             self.last_camera_pose_sig = pose_sig;
@@ -5873,6 +6005,16 @@ impl EarthViewport {
         }
     }
 
+    /// Returns the current progressive idle refinement stage (`0` moving/off, `1` medium, `2` full).
+    #[inline]
+    pub fn idle_refinement_stage(&self) -> u8 {
+        if !self.input.idle_high_res.enabled {
+            0
+        } else {
+            self.idle_stage
+        }
+    }
+
     /// Returns `true` when idle high-res refinement is enabled and currently refining the stationary view.
     #[inline]
     pub fn is_idle_high_res_active(&self) -> bool {
@@ -6032,6 +6174,16 @@ impl EarthViewport {
 
     pub fn stats(&self) -> EarthViewportStats {
         self.worker.stats()
+    }
+
+    /// Captures a live terrain-resolution and streaming-fetch debug snapshot from the
+    /// background tile worker and active streaming [`TileSource`].
+    pub fn fetch_debug_snapshot(
+        &self,
+        max_queued: usize,
+        max_recent: usize,
+    ) -> EarthFetchDebugSnapshot {
+        self.worker.fetch_debug_snapshot(max_queued, max_recent)
     }
 
     /// Samples terrain elevation in metres above the WGS84 ellipsoid at `(lat_deg, lon_deg)`.
@@ -6423,6 +6575,92 @@ mod dem_morph_tests {
         assert!(
             snap.sample_elevation_m(37.82, -122.50) > 200.0,
             "settled ground snapshot must reflect live 240 m DEM"
+        );
+    }
+
+    #[test]
+    fn ocean_off_disables_gpu_ocean_and_splashes_even_when_plugin_is_registered() {
+        let mut input = EarthInput::default();
+        input.ocean_waves.enabled = false;
+        let mut vp = EarthViewport::new(&input, Box::new(crate::tiles::MemoryTileSource::new()));
+        // Standard plugin registry registers OceanWavesPlugin with enabled=true,
+        // yet Ocean: Off (input.ocean_waves.enabled == false) MUST keep GPU ocean disabled!
+        vp.sync_gpu_extension_state(None);
+        {
+            let st = vp.gpu_ext_state.read().unwrap();
+            assert!(
+                !st.ocean.enabled,
+                "GPU ocean must remain OFF when ocean_waves.enabled == false"
+            );
+            assert!(
+                !st.splashes.enabled,
+                "GPU cliff splashes must remain OFF when ocean_waves.enabled == false"
+            );
+        }
+
+        vp.set_ocean_waves_enabled(true);
+        {
+            let st = vp.gpu_ext_state.read().unwrap();
+            assert!(st.ocean.enabled, "GPU ocean must enable on toggle ON");
+            assert!(st.splashes.enabled, "GPU splashes must enable on toggle ON");
+        }
+
+        vp.set_ocean_waves_enabled(false);
+        {
+            let st = vp.gpu_ext_state.read().unwrap();
+            assert!(!st.ocean.enabled, "GPU ocean must immediately turn OFF on toggle OFF");
+            assert!(!st.splashes.enabled, "GPU splashes must immediately turn OFF on toggle OFF");
+        }
+    }
+
+    #[test]
+    fn passive_ground_elevation_refinement_never_resets_idle_high_res() {
+        let mut input = EarthInput::default();
+        input.idle_high_res.enabled = true;
+        input.idle_high_res.idle_delay_s = 0.45;
+        let mut orbit = crate::controller::EarthOrbitController::new();
+        orbit.set_viewport_size(1440.0, 900.0);
+        orbit.jump_to(17.6165, -101.5453, 8_000.0, 20.0, 55.0);
+        let (init_cam, init_up) = orbit.to_camera_and_up(false, 120.0);
+        input.camera = init_cam;
+        input.camera_up_ecef = init_up;
+
+        let mut vp = EarthViewport::new(&input, Box::new(crate::tiles::MemoryTileSource::new()));
+        // Settle focus_ground_m to coarse DEM height (120 m).
+        for _ in 0..30 {
+            let _ = orbit.step_damping_detailed(0.05, false, |_, _| 120.0);
+        }
+        // Advance stationary idle refinement through stage 1 -> stage 2.
+        for _ in 0..10 {
+            vp.step_idle_refinement(0.15, false);
+        }
+        assert_eq!(vp.idle_refinement_stage(), 2);
+
+        // Now a finer z14 DEM tile arrives and refines focus ground elevation from 120 m -> 128.5 m!
+        let (dirty, motion_active) = orbit.step_damping_detailed(0.016, false, |_, _| 128.5);
+        assert!(dirty, "ground height easing must still repaint GPU camera");
+        assert!(
+            !motion_active,
+            "passive DEM ground settling must NOT be classified as active user camera motion"
+        );
+
+        let (refined_cam, refined_up) = orbit.to_camera_and_up(false, orbit.focus_ground_m);
+        vp.update_camera_with_up(&refined_cam, refined_up, 1440.0, 900.0);
+        vp.step_idle_refinement(0.016, false);
+        assert_eq!(
+            vp.idle_refinement_stage(),
+            2,
+            "passive focus.height_m refinement must NEVER reset Idle Hi-Res back to stage 0"
+        );
+
+        // Actual user pan (lat_deg change) MUST still reset Idle Hi-Res back to stage 0 immediately.
+        let mut panned_cam = refined_cam;
+        panned_cam.focus.lat_deg += 0.01;
+        vp.update_camera_with_up(&panned_cam, refined_up, 1440.0, 900.0);
+        assert_eq!(
+            vp.idle_refinement_stage(),
+            0,
+            "real geographic pan must immediately reset Idle Hi-Res stage to 0"
         );
     }
 }

@@ -532,6 +532,10 @@ impl TileSource for EarthDefaultTileSource {
     fn set_tile_ready_callback(&mut self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.set_on_tile_ready(cb);
     }
+
+    fn fetch_monitor(&self) -> Option<Arc<crate::tiles::TileFetchMonitor>> {
+        self.network.as_ref().map(|net| net.fetch_monitor())
+    }
 }
 
 #[cfg(test)]

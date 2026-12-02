@@ -2423,26 +2423,21 @@ pub fn retained_camera_uniforms_for_morph(
     )
 }
 
-/// Maximum depth (metres below sea level) that tile meshes keep for sea-floor relief.
-pub const SEABED_MAX_DEPTH_M: f64 = 35.0;
-
-/// Smoothly limits raw sea-floor bathymetry to `[-SEABED_MAX_DEPTH_M, 0]` metres.
+/// Maximum depth (metres below sea level) that surface tile meshes dip below the geoid.
 ///
-/// Land and shallow positive heights pass through unchanged. Negative heights use a
-/// hyperbolic roll-off `-(35 * tanh(|h| / 60))`, which stays continuous and monotonic,
-/// preserves coastal-shelf slopes near zero and flattens abyssal depths. This keeps the
-/// dedicated sea surface at exactly `0 m` while preventing vertical sea-floor cliffs next to
-/// tiles whose elevation has not streamed in yet.
+/// Surface terrain meshes clamp ocean bathymetry to `0.0 m` sea level so coastal satellite
+/// imagery, ships, and the GPU ocean surface remain strictly aligned with zero underwater
+/// stair-step cliffs from coarse merged bathymetry datasets.
+pub const SEABED_MAX_DEPTH_M: f64 = 0.0;
+
+/// Clamps raw ocean bathymetry (`< 0.0 m`) cleanly to sea level (`0.0 m`) while preserving
+/// all positive land elevations unchanged (non-finite values map to `0.0`).
 #[inline]
 pub fn clamp_bathymetry_m(height_m: f64) -> f64 {
-    if height_m >= 0.0 || !height_m.is_finite() {
-        if height_m.is_finite() {
-            height_m
-        } else {
-            0.0
-        }
+    if height_m.is_finite() && height_m > 0.0 {
+        height_m
     } else {
-        -(SEABED_MAX_DEPTH_M * (height_m.abs() / 60.0).tanh())
+        0.0
     }
 }
 
@@ -2571,7 +2566,7 @@ pub fn build_tile_local_rtc_mesh_morphed(
                     } else {
                         crate::scene::uv_in_tile(elevation_tile, lat_row, sample_lon)
                     };
-                    clamp_bathymetry_m(elev_grid.sample_bilinear(tu, tv) as f64)
+                    clamp_bathymetry_m(elev_grid.sample_surface_bilinear(tu, tv) as f64)
                 })
                 .unwrap_or(0.0);
             let (p, radial) = project_point(lat_row, lon, height);
@@ -2701,16 +2696,22 @@ mod metric_tests {
         assert_eq!(clamp_bathymetry_m(0.0), 0.0);
         assert_eq!(clamp_bathymetry_m(1234.5), 1234.5);
         assert_eq!(clamp_bathymetry_m(f64::NAN), 0.0);
-        let mut prev = 0.0;
-        for depth in [-1.0, -5.0, -25.0, -60.0, -200.0, -1_000.0, -3_800.0, -11_000.0] {
+        assert_eq!(clamp_bathymetry_m(f64::NEG_INFINITY), 0.0);
+        for depth in [-0.1, -1.0, -5.0, -25.0, -60.0, -200.0, -1_088.2, -3_800.0, -11_000.0] {
             let h = clamp_bathymetry_m(depth);
-            assert!(h <= prev, "monotonic: {h} <= {prev}");
-            assert!(h >= -SEABED_MAX_DEPTH_M - 1e-9, "bounded: {h}");
-            prev = h;
+            assert_eq!(h, 0.0, "ocean bathymetry {depth} m must clamp cleanly to sea level");
         }
-        // Near the shoreline the slope is preserved (35/60 ~= 0.583 of the raw slope).
-        assert!((clamp_bathymetry_m(-1.0) + 0.583).abs() < 0.01);
-        assert!(clamp_bathymetry_m(-11_000.0) > -35.001);
+        // Adjacent -1088 m ocean bathymetry texel must NOT drag positive beach heights below sea level.
+        let coastal = crate::tiles::TileElevation {
+            width: 2,
+            height: 2,
+            heights_m: vec![10.0, -1_088.2, 10.0, -1_088.2],
+        };
+        let mid = coastal.sample_surface_bilinear(0.5, 0.5);
+        assert!(
+            (mid - 5.0).abs() < 1e-4,
+            "midpoint between +10m beach and -1088m trench must slope smoothly to +5m, got {mid}"
+        );
     }
 
     #[test]
@@ -2734,10 +2735,9 @@ mod metric_tests {
             max_delta = max_delta.max(d);
         }
         assert!(
-            (max_delta as f64) <= SEABED_MAX_DEPTH_M + 1.0,
-            "abyssal depth must be clamped, got {max_delta} m"
+            (max_delta as f64) <= SEABED_MAX_DEPTH_M + 1e-3,
+            "abyssal bathymetry must stay strictly flush with 0 m sea level, got {max_delta} m"
         );
-        assert!(max_delta > 30.0, "deep water still sits at the clamped floor");
     }
 
     #[test]

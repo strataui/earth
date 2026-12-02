@@ -13,12 +13,13 @@
 //! Because the transport sits behind a trait, the plugin has no shell
 //! dependency and tests can use an in-memory source.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
     mpsc::{channel, Receiver},
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, RwLock,
 };
+use std::time::Instant;
 
 use crate::geodesy::{tile_bounds_mercator, Geodetic, TileKey};
 use strata_render::texture3d::{
@@ -111,6 +112,43 @@ impl TileElevation {
         let s10 = self.sample_at(x1, y0);
         let s01 = self.sample_at(x0, y1);
         let s11 = self.sample_at(x1, y1);
+        let top = s00 + (s10 - s00) * tx;
+        let bottom = s01 + (s11 - s01) * tx;
+        top + (bottom - top) * ty
+    }
+
+    /// Bilinearly samples above-sea-level surface elevation at tile UV `(u, v)` in `[0, 1]^2`,
+    /// clamping each corner texel to `>= 0.0 m` *before* interpolation so deep negative ocean
+    /// bathymetry (e.g. `-1,000 m` ETOPO1 texels next to coastal beaches) never erodes adjacent
+    /// positive coastline heights or forms underwater cliff walls.
+    pub fn sample_surface_bilinear(&self, u: f32, v: f32) -> f32 {
+        if !self.is_valid() {
+            return 0.0;
+        }
+        let max_x = (self.width - 1) as f32;
+        let max_y = (self.height - 1) as f32;
+        let fx = u.clamp(0.0, 1.0) * max_x;
+        let fy = v.clamp(0.0, 1.0) * max_y;
+
+        let x0 = (fx.floor() as usize).min(self.width as usize - 1);
+        let y0 = (fy.floor() as usize).min(self.height as usize - 1);
+        let x1 = (x0 + 1).min(self.width as usize - 1);
+        let y1 = (y0 + 1).min(self.height as usize - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+
+        #[inline]
+        fn clamp_surf(h: f32) -> f32 {
+            if h.is_finite() && h > 0.0 {
+                h
+            } else {
+                0.0
+            }
+        }
+        let s00 = clamp_surf(self.sample_at(x0, y0));
+        let s10 = clamp_surf(self.sample_at(x1, y0));
+        let s01 = clamp_surf(self.sample_at(x0, y1));
+        let s11 = clamp_surf(self.sample_at(x1, y1));
         let top = s00 + (s10 - s00) * tx;
         let bottom = s01 + (s11 - s01) * tx;
         top + (bottom - top) * ty
@@ -523,7 +561,7 @@ pub fn stitch_elevation_with_neighbors(
         let tv = v0 + (v1 - v0) * (row as f32 / denom);
         for col in 0..n {
             let tu = u0 + (u1 - u0) * (col as f32 / denom);
-            base_h.push(base.sample_bilinear(tu, tv));
+            base_h.push(base.sample_surface_bilinear(tu, tv));
         }
     }
 
@@ -660,6 +698,12 @@ pub trait TileSource {
 
     /// Registers an optional wakeup callback invoked on background fetch completion.
     fn set_tile_ready_callback(&mut self, _cb: Option<Arc<dyn Fn() + Send + Sync>>) {}
+
+    /// Returns a shared handle for live inspection of in-flight, queued, and recently
+    /// completed streaming tile fetches, when supported by the source.
+    fn fetch_monitor(&self) -> Option<Arc<TileFetchMonitor>> {
+        None
+    }
 }
 
 /// Identifies an uploaded tile image so repeated frames reuse one handle.
@@ -1594,6 +1638,10 @@ impl<S: TileSource> TileSource for LruTileCacheSource<S> {
             .peek_elevation(key)
             .or_else(|| self.inner.peek_cached_elevation(key))
     }
+
+    fn fetch_monitor(&self) -> Option<Arc<TileFetchMonitor>> {
+        self.inner.fetch_monitor()
+    }
 }
 
 /// Converts a slippy/quadtree [`TileKey`] into a Bing Maps QuadKey string (`'0'..='3'` digits).
@@ -1956,10 +2004,7 @@ impl Default for StandardHttpTransport {
         let user_agent =
             "StrataEarth/0.1 (SlippyTileStreaming; https://github.com/strataui)".to_string();
         #[cfg(feature = "network")]
-        let agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_millis(timeout_ms))
-            .user_agent(&user_agent)
-            .build();
+        let agent = Self::build_http_agent(timeout_ms, &user_agent);
         Self {
             user_agent,
             timeout_ms,
@@ -1971,6 +2016,20 @@ impl Default for StandardHttpTransport {
 }
 
 impl StandardHttpTransport {
+    #[cfg(feature = "network")]
+    fn build_http_agent(timeout_ms: u64, user_agent: &str) -> ureq::Agent {
+        let total = std::time::Duration::from_millis(timeout_ms);
+        let connect = std::time::Duration::from_millis(timeout_ms.min(5_000));
+        ureq::AgentBuilder::new()
+            .timeout_connect(connect)
+            .timeout_read(total)
+            .timeout(total)
+            .max_idle_connections(64)
+            .max_idle_connections_per_host(16)
+            .user_agent(user_agent)
+            .build()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -1979,10 +2038,7 @@ impl StandardHttpTransport {
         self.user_agent = ua.into();
         #[cfg(feature = "network")]
         {
-            self.agent = ureq::AgentBuilder::new()
-                .timeout(std::time::Duration::from_millis(self.timeout_ms))
-                .user_agent(&self.user_agent)
-                .build();
+            self.agent = Self::build_http_agent(self.timeout_ms, &self.user_agent);
         }
         self
     }
@@ -1991,10 +2047,7 @@ impl StandardHttpTransport {
         self.timeout_ms = timeout_ms;
         #[cfg(feature = "network")]
         {
-            self.agent = ureq::AgentBuilder::new()
-                .timeout(std::time::Duration::from_millis(self.timeout_ms))
-                .user_agent(&self.user_agent)
-                .build();
+            self.agent = Self::build_http_agent(self.timeout_ms, &self.user_agent);
         }
         self
     }
@@ -2573,11 +2626,50 @@ pub const FETCH_WEIGHT_FINE_ELEVATION: f64 = 260_000.0;
 pub const FETCH_WEIGHT_FINE_IMAGERY: f64 = 200_000.0;
 /// Night-lights overlay tiles.
 pub const FETCH_WEIGHT_NIGHT_LIGHTS: f64 = 50_000.0;
+/// Total concurrent streaming tile fetch workers spawned by [`NetworkTileSource`].
+pub const FETCH_WORKER_COUNT: usize = 12;
 /// Fetch workers reserved exclusively for elevation tiles so a burst of fine imagery requests
 /// can never stall heightmap streaming.
-pub const ELEVATION_LANE_WORKERS: usize = 2;
+pub const ELEVATION_LANE_WORKERS: usize = 4;
+/// Fetch workers reserved for non-elevation (imagery / night-lights) tiles so slow DEM servers
+/// can never hijack imagery sockets — even when elevation tiles are enqueued earlier in the frame.
+pub const IMAGERY_LANE_WORKERS: usize = 4;
 /// Coarsest ancestor level pre-warmed when a DEM tile misses every cache.
 const ELEVATION_PREWARM_MIN_LEVEL: u8 = 6;
+
+/// Scheduling lane assigned to a streaming tile fetch worker thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileWorkerLane {
+    /// Dedicated elevation-only lane (never blocked by imagery bursts).
+    ElevationOnly,
+    /// Dedicated imagery/overlay lane (never blocked by slow DEM servers).
+    ImageryOnly,
+    /// General best-score lane across all tile kinds.
+    General,
+}
+
+impl TileWorkerLane {
+    #[inline]
+    pub fn for_worker(worker_idx: usize) -> Self {
+        if worker_idx < ELEVATION_LANE_WORKERS {
+            Self::ElevationOnly
+        } else if worker_idx < ELEVATION_LANE_WORKERS + IMAGERY_LANE_WORKERS {
+            Self::ImageryOnly
+        } else {
+            Self::General
+        }
+    }
+
+    /// Short 4-character lane badge for compact HUD/debug tables.
+    #[inline]
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::ElevationOnly => "DEM*",
+            Self::ImageryOnly => "IMG*",
+            Self::General => "ANY ",
+        }
+    }
+}
 
 /// Scheduling weight of a tile fetch. Elevation tasks only exist while the heightmap is
 /// enabled, so this makes the priority model elevation-first exactly when it matters.
@@ -2597,6 +2689,126 @@ pub fn fetch_kind_weight(is_elevation: bool, is_night: bool, level: u8) -> f64 {
     }
 }
 
+/// Classification of a streaming tile fetch request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileFetchKind {
+    Imagery,
+    Elevation,
+    NightLights,
+}
+
+impl TileFetchKind {
+    #[inline]
+    fn from_data_key(key: TileDataKey) -> Self {
+        match key {
+            TileDataKey::Imagery(_) => Self::Imagery,
+            TileDataKey::Elevation(_) => Self::Elevation,
+            TileDataKey::NightLights(_) => Self::NightLights,
+        }
+    }
+
+    /// Short 3-character tag for compact HUD/debug tables.
+    #[inline]
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Imagery => "IMG",
+            Self::Elevation => "DEM",
+            Self::NightLights => "NGT",
+        }
+    }
+}
+
+/// Terminal outcome of a completed background tile fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileFetchOutcome {
+    NetworkOk,
+    DiskHit,
+    NotFoundOrPlaceholder,
+    Error,
+}
+
+impl TileFetchOutcome {
+    /// Short 3-4 character tag for compact HUD/debug tables.
+    #[inline]
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::NetworkOk => "NET",
+            Self::DiskHit => "DSK",
+            Self::NotFoundOrPlaceholder => "404",
+            Self::Error => "ERR",
+        }
+    }
+}
+
+/// Snapshot of a tile fetch currently executing on a background worker thread.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InFlightTileFetch {
+    pub worker_idx: usize,
+    pub lane: TileWorkerLane,
+    pub elevation_lane: bool,
+    pub kind: TileFetchKind,
+    pub tile: TileKey,
+    pub score: f64,
+    pub kind_weight: f64,
+    pub norm_dist: f64,
+    pub from_disk_queue: bool,
+    pub elapsed_ms: u32,
+    pub url: String,
+}
+
+/// Snapshot of a pending tile fetch waiting in the priority queue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedTileFetch {
+    pub kind: TileFetchKind,
+    pub tile: TileKey,
+    pub score: f64,
+    pub kind_weight: f64,
+    pub norm_dist: f64,
+    pub from_disk_queue: bool,
+    pub age_ms: u32,
+}
+
+/// Snapshot of a recently completed tile fetch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletedTileFetch {
+    pub seq: u64,
+    pub worker_idx: usize,
+    pub kind: TileFetchKind,
+    pub tile: TileKey,
+    pub outcome: TileFetchOutcome,
+    pub duration_ms: u32,
+    pub bytes: usize,
+    pub finished_ago_ms: u32,
+    pub detail: String,
+}
+
+/// Live streaming fetch telemetry snapshot from [`NetworkTileSource`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TileFetchDebugSnapshot {
+    pub generation: u64,
+    pub worker_count: usize,
+    pub elevation_lane_workers: usize,
+    pub imagery_lane_workers: usize,
+    pub focus_lat: f64,
+    pub focus_lon: f64,
+    pub focus_alt_m: f64,
+    pub queued_imagery: usize,
+    pub queued_elevation: usize,
+    pub queued_night: usize,
+    pub stats: NetworkTileStats,
+    pub completed_network_ok: u64,
+    pub completed_disk_hits: u64,
+    pub completed_not_found: u64,
+    pub completed_errors: u64,
+    pub total_bytes_received: u64,
+    pub last_frame_cancelled: usize,
+    pub in_flight: Vec<InFlightTileFetch>,
+    pub top_queued: Vec<QueuedTileFetch>,
+    pub recent: Vec<CompletedTileFetch>,
+}
+
+const MAX_RECENT_FETCH_RECORDS: usize = 32;
+
 struct FetchTask {
     key: TileDataKey,
     tile: TileKey,
@@ -2605,8 +2817,35 @@ struct FetchTask {
     provider_gen: u64,
     url: String,
     is_elevation: bool,
+    is_disk_hit: bool,
     elevation_encoding: ElevationEncoding,
     disk_cache_path: Option<PathBuf>,
+    enqueued_at: Instant,
+}
+
+struct ActiveWorkerFetch {
+    worker_idx: usize,
+    lane: TileWorkerLane,
+    key: TileDataKey,
+    tile: TileKey,
+    score: f64,
+    kind_weight: f64,
+    norm_dist: f64,
+    from_disk_queue: bool,
+    started_at: Instant,
+    url: String,
+}
+
+struct CompletedFetchRecord {
+    seq: u64,
+    worker_idx: usize,
+    key: TileDataKey,
+    tile: TileKey,
+    outcome: TileFetchOutcome,
+    duration_ms: u32,
+    bytes: usize,
+    finished_at: Instant,
+    detail: String,
 }
 
 struct DynamicFetchQueue {
@@ -2620,10 +2859,26 @@ struct DynamicFetchQueue {
     focus_lon: f64,
     focus_alt_m: f64,
     shutdown: bool,
+    worker_count: usize,
+    active_workers: Vec<Option<ActiveWorkerFetch>>,
+    recent: VecDeque<CompletedFetchRecord>,
+    completed_seq: u64,
+    completed_network_ok: u64,
+    completed_disk_hits: u64,
+    completed_not_found: u64,
+    completed_errors: u64,
+    total_bytes_received: u64,
+    last_frame_cancelled: usize,
+    stats_mirror: NetworkTileStats,
 }
 
 impl DynamicFetchQueue {
-    fn new() -> Self {
+    fn new(worker_count: usize) -> Self {
+        let count = worker_count.max(1);
+        let mut active_workers = Vec::with_capacity(count);
+        for _ in 0..count {
+            active_workers.push(None);
+        }
         Self {
             tasks: HashMap::new(),
             in_flight: HashSet::new(),
@@ -2635,10 +2890,21 @@ impl DynamicFetchQueue {
             focus_lon: 0.0,
             focus_alt_m: 1_000_000.0,
             shutdown: false,
+            worker_count: count,
+            active_workers,
+            recent: VecDeque::with_capacity(MAX_RECENT_FETCH_RECORDS),
+            completed_seq: 0,
+            completed_network_ok: 0,
+            completed_disk_hits: 0,
+            completed_not_found: 0,
+            completed_errors: 0,
+            total_bytes_received: 0,
+            last_frame_cancelled: 0,
+            stats_mirror: NetworkTileStats::default(),
         }
     }
 
-    fn task_score(&self, task: &FetchTask) -> f64 {
+    fn task_score_parts(&self, task: &FetchTask) -> (f64, f64) {
         let gen_score = if task.generation == self.generation {
             1_000_000.0
         } else {
@@ -2658,27 +2924,203 @@ impl DynamicFetchQueue {
             .to_degrees()
             .max(0.02);
         let norm_dist = (ang_dist / view_deg).min(24.0);
-        let zoom_bias = -(task.tile.level as f64) * 3_000.0;
-        gen_score + task.kind_weight + zoom_bias - norm_dist * 400.0
+        // Keep focus proximity dominant within each tier so close-up center land tiles always
+        // outrank distant horizon tiles, while still preferring local stepping-stone ancestors.
+        let zoom_bias = -(task.tile.level as f64) * 600.0;
+        let score = gen_score + task.kind_weight + zoom_bias - norm_dist * 2_500.0;
+        (score, norm_dist)
     }
 
-    fn pop_best_filtered(&mut self, elevation_only: bool) -> Option<FetchTask> {
+    fn pick_best_matching(&self, predicate: impl Fn(TileDataKey, &FetchTask) -> bool) -> Option<(TileDataKey, f64, f64)> {
         let mut best_key: Option<TileDataKey> = None;
         let mut best_score = f64::NEG_INFINITY;
-        for (k, t) in &self.tasks {
-            if elevation_only && !t.is_elevation {
+        let mut best_dist = 0.0;
+        for (&k, t) in &self.tasks {
+            if !predicate(k, t) {
                 continue;
             }
-            let s = self.task_score(t);
+            let (s, d) = self.task_score_parts(t);
             if s > best_score {
                 best_score = s;
-                best_key = Some(*k);
+                best_dist = d;
+                best_key = Some(k);
             }
         }
-        let k = best_key?;
+        best_key.map(|k| (k, best_score, best_dist))
+    }
+
+    fn pop_best_filtered(&mut self, worker_idx: usize, lane: TileWorkerLane) -> Option<FetchTask> {
+        let picked = match lane {
+            TileWorkerLane::ElevationOnly => self.pick_best_matching(|_, t| t.is_elevation),
+            TileWorkerLane::ImageryOnly => self.pick_best_matching(|_, t| !t.is_elevation),
+            TileWorkerLane::General => self.pick_best_matching(|_, _| true),
+        };
+        let (k, best_score, best_dist) = picked?;
         let task = self.tasks.remove(&k)?;
         self.in_flight.insert((k, task.provider_gen));
+        if let Some(slot) = self.active_workers.get_mut(worker_idx) {
+            *slot = Some(ActiveWorkerFetch {
+                worker_idx,
+                lane,
+                key: k,
+                tile: task.tile,
+                score: best_score,
+                kind_weight: task.kind_weight,
+                norm_dist: best_dist,
+                from_disk_queue: task.is_disk_hit,
+                started_at: Instant::now(),
+                url: task.url.clone(),
+            });
+        }
         Some(task)
+    }
+
+    fn snapshot(&self, max_queued: usize, max_recent: usize) -> TileFetchDebugSnapshot {
+        let now = Instant::now();
+        let mut queued_imagery = 0usize;
+        let mut queued_elevation = 0usize;
+        let mut queued_night = 0usize;
+        let mut scored_queued: Vec<QueuedTileFetch> = if max_queued > 0 {
+            Vec::with_capacity(self.tasks.len())
+        } else {
+            Vec::new()
+        };
+        for (k, t) in &self.tasks {
+            let kind = TileFetchKind::from_data_key(*k);
+            match kind {
+                TileFetchKind::Imagery => queued_imagery += 1,
+                TileFetchKind::Elevation => queued_elevation += 1,
+                TileFetchKind::NightLights => queued_night += 1,
+            }
+            if max_queued > 0 {
+                let (score, norm_dist) = self.task_score_parts(t);
+                scored_queued.push(QueuedTileFetch {
+                    kind,
+                    tile: t.tile,
+                    score,
+                    kind_weight: t.kind_weight,
+                    norm_dist,
+                    from_disk_queue: t.is_disk_hit,
+                    age_ms: now
+                        .saturating_duration_since(t.enqueued_at)
+                        .as_millis()
+                        .min(u32::MAX as u128) as u32,
+                });
+            }
+        }
+        if max_queued > 0 && scored_queued.len() > 1 {
+            scored_queued.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            scored_queued.truncate(max_queued);
+        }
+
+        let mut in_flight = Vec::with_capacity(self.active_workers.len());
+        for active in self.active_workers.iter().flatten() {
+            in_flight.push(InFlightTileFetch {
+                worker_idx: active.worker_idx,
+                lane: active.lane,
+                elevation_lane: active.lane == TileWorkerLane::ElevationOnly,
+                kind: TileFetchKind::from_data_key(active.key),
+                tile: active.tile,
+                score: active.score,
+                kind_weight: active.kind_weight,
+                norm_dist: active.norm_dist,
+                from_disk_queue: active.from_disk_queue,
+                elapsed_ms: now
+                    .saturating_duration_since(active.started_at)
+                    .as_millis()
+                    .min(u32::MAX as u128) as u32,
+                url: active.url.clone(),
+            });
+        }
+
+        let recent_cap = max_recent.min(self.recent.len());
+        let mut recent = Vec::with_capacity(recent_cap);
+        for rec in self.recent.iter().rev().take(recent_cap) {
+            recent.push(CompletedTileFetch {
+                seq: rec.seq,
+                worker_idx: rec.worker_idx,
+                kind: TileFetchKind::from_data_key(rec.key),
+                tile: rec.tile,
+                outcome: rec.outcome,
+                duration_ms: rec.duration_ms,
+                bytes: rec.bytes,
+                finished_ago_ms: now
+                    .saturating_duration_since(rec.finished_at)
+                    .as_millis()
+                    .min(u32::MAX as u128) as u32,
+                detail: rec.detail.clone(),
+            });
+        }
+
+        let elev_lanes = ELEVATION_LANE_WORKERS.min(self.worker_count);
+        let img_lanes = IMAGERY_LANE_WORKERS.min(self.worker_count.saturating_sub(elev_lanes));
+        TileFetchDebugSnapshot {
+            generation: self.generation,
+            worker_count: self.worker_count,
+            elevation_lane_workers: elev_lanes,
+            imagery_lane_workers: img_lanes,
+            focus_lat: self.focus_lat,
+            focus_lon: self.focus_lon,
+            focus_alt_m: self.focus_alt_m,
+            queued_imagery,
+            queued_elevation,
+            queued_night,
+            stats: self.stats_mirror,
+            completed_network_ok: self.completed_network_ok,
+            completed_disk_hits: self.completed_disk_hits,
+            completed_not_found: self.completed_not_found,
+            completed_errors: self.completed_errors,
+            total_bytes_received: self.total_bytes_received,
+            last_frame_cancelled: self.last_frame_cancelled,
+            in_flight,
+            top_queued: scored_queued,
+            recent,
+        }
+    }
+}
+
+/// Thread-safe handle for live inspection of a [`NetworkTileSource`]'s active worker slots,
+/// priority queue ordering, and recent fetch completions without blocking on terrain builds.
+#[derive(Clone)]
+pub struct TileFetchMonitor {
+    queue_slot: Arc<RwLock<Arc<(Mutex<DynamicFetchQueue>, Condvar)>>>,
+}
+
+impl std::fmt::Debug for TileFetchMonitor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TileFetchMonitor").finish_non_exhaustive()
+    }
+}
+
+impl TileFetchMonitor {
+    fn new(queue: Arc<(Mutex<DynamicFetchQueue>, Condvar)>) -> Self {
+        Self {
+            queue_slot: Arc::new(RwLock::new(queue)),
+        }
+    }
+
+    fn replace_queue(&self, queue: Arc<(Mutex<DynamicFetchQueue>, Condvar)>) {
+        if let Ok(mut guard) = self.queue_slot.write() {
+            *guard = queue;
+        }
+    }
+
+    /// Captures a live snapshot of in-flight workers, up to `max_queued` highest-priority pending
+    /// requests, and up to `max_recent` most recently completed fetches.
+    pub fn snapshot(&self, max_queued: usize, max_recent: usize) -> TileFetchDebugSnapshot {
+        let queue = match self.queue_slot.read() {
+            Ok(g) => Arc::clone(&*g),
+            Err(_) => return TileFetchDebugSnapshot::default(),
+        };
+        queue
+            .0
+            .lock()
+            .map(|g| g.snapshot(max_queued, max_recent))
+            .unwrap_or_default()
     }
 }
 
@@ -2705,6 +3147,7 @@ pub struct NetworkTileSource {
     transport: Arc<dyn HttpTransport>,
     uses_default_transport: bool,
     queue: Arc<(Mutex<DynamicFetchQueue>, Condvar)>,
+    monitor: Arc<TileFetchMonitor>,
     results_tx: std::sync::mpsc::Sender<WorkerResultMsg>,
     results_rx: Receiver<WorkerResultMsg>,
     on_tile_ready: TileReadySlot,
@@ -2750,12 +3193,16 @@ impl NetworkTileSource {
         transport: Arc<dyn HttpTransport>,
         uses_default_transport: bool,
     ) -> Self {
-        let queue = Arc::new((Mutex::new(DynamicFetchQueue::new()), Condvar::new()));
+        let queue = Arc::new((
+            Mutex::new(DynamicFetchQueue::new(FETCH_WORKER_COUNT)),
+            Condvar::new(),
+        ));
+        let monitor = Arc::new(TileFetchMonitor::new(Arc::clone(&queue)));
         let (results_tx, results_rx) = channel::<WorkerResultMsg>();
         let on_tile_ready: TileReadySlot = Arc::new(Mutex::new(None));
 
         Self::spawn_fetch_workers(
-            8,
+            FETCH_WORKER_COUNT,
             Arc::clone(&queue),
             results_tx.clone(),
             Arc::clone(&transport),
@@ -2785,6 +3232,7 @@ impl NetworkTileSource {
             transport,
             uses_default_transport,
             queue,
+            monitor,
             results_tx,
             results_rx,
             on_tile_ready,
@@ -2830,7 +3278,7 @@ impl NetworkTileSource {
             let _ = std::thread::Builder::new()
                 .name(format!("strata-tile-fetcher-{idx}"))
                 .spawn(move || loop {
-                    let elevation_lane = idx < ELEVATION_LANE_WORKERS;
+                    let lane = TileWorkerLane::for_worker(idx);
                     let task = {
                         let (lock, cv) = &*q;
                         let mut guard = match lock.lock() {
@@ -2841,7 +3289,7 @@ impl NetworkTileSource {
                             if guard.shutdown {
                                 return;
                             }
-                            if let Some(t) = guard.pop_best_filtered(elevation_lane) {
+                            if let Some(t) = guard.pop_best_filtered(idx, lane) {
                                 break t;
                             }
                             guard = match cv.wait(guard) {
@@ -2850,21 +3298,93 @@ impl NetworkTileSource {
                             };
                         }
                     };
-                    let result = Self::process_fetch_task(&worker_transport, &task);
+                    let started_at = Instant::now();
+                    let raw_result = Self::process_fetch_task(&worker_transport, &task);
+                    let duration_ms = started_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    let (result, outcome, bytes, detail) = match raw_result {
+                        Ok((data, from_disk, nbytes)) => (
+                            Ok(data),
+                            if from_disk {
+                                TileFetchOutcome::DiskHit
+                            } else {
+                                TileFetchOutcome::NetworkOk
+                            },
+                            nbytes,
+                            String::new(),
+                        ),
+                        Err(err) => {
+                            let is_404 = matches!(
+                                &err,
+                                TileError::Transport(msg)
+                                    if msg.contains("404") || msg.contains("400") || msg.contains("410")
+                            );
+                            let short_err = match &err {
+                                TileError::Transport(m) | TileError::Decode(m) => {
+                                    let trimmed = m.trim();
+                                    if trimmed.len() > 72 {
+                                        format!("{}...", &trimmed[..72])
+                                    } else {
+                                        trimmed.to_string()
+                                    }
+                                }
+                                TileError::NotCached => "not cached".to_string(),
+                            };
+                            (
+                                Err(err),
+                                if is_404 {
+                                    TileFetchOutcome::NotFoundOrPlaceholder
+                                } else {
+                                    TileFetchOutcome::Error
+                                },
+                                0,
+                                short_err,
+                            )
+                        }
+                    };
                     let ok = result.is_ok();
-                    let is_permanent_miss = matches!(
-                        &result,
-                        Err(TileError::Transport(msg))
-                            if msg.contains("404") || msg.contains("400") || msg.contains("410")
-                    );
+                    let is_permanent_miss = outcome == TileFetchOutcome::NotFoundOrPlaceholder;
                     if let Ok(mut guard) = q.0.lock() {
                         guard.in_flight.remove(&(task.key, task.provider_gen));
+                        if let Some(slot) = guard.active_workers.get_mut(idx) {
+                            *slot = None;
+                        }
                         if is_permanent_miss {
                             if guard.not_found_keys.len() > 2048 {
                                 guard.not_found_keys.clear();
                             }
                             guard.not_found_keys.insert((task.key, task.provider_gen));
                         }
+                        guard.completed_seq = guard.completed_seq.wrapping_add(1);
+                        let seq = guard.completed_seq;
+                        match outcome {
+                            TileFetchOutcome::NetworkOk => {
+                                guard.completed_network_ok += 1;
+                                guard.total_bytes_received += bytes as u64;
+                            }
+                            TileFetchOutcome::DiskHit => {
+                                guard.completed_disk_hits += 1;
+                            }
+                            TileFetchOutcome::NotFoundOrPlaceholder => {
+                                guard.completed_not_found += 1;
+                            }
+                            TileFetchOutcome::Error => {
+                                guard.completed_errors += 1;
+                            }
+                        }
+                        if guard.recent.len() >= MAX_RECENT_FETCH_RECORDS {
+                            guard.recent.pop_front();
+                        }
+                        guard.recent.push_back(CompletedFetchRecord {
+                            seq,
+                            worker_idx: idx,
+                            key: task.key,
+                            tile: task.tile,
+                            outcome,
+                            duration_ms,
+                            bytes,
+                            finished_at: Instant::now(),
+                            detail,
+                        });
                     }
                     let _ = tx.send((task.key, task.provider_gen, result));
                     if ok || is_permanent_miss {
@@ -2883,15 +3403,19 @@ impl NetworkTileSource {
             guard.shutdown = true;
             self.queue.1.notify_all();
         }
-        let queue = Arc::new((Mutex::new(DynamicFetchQueue::new()), Condvar::new()));
+        let queue = Arc::new((
+            Mutex::new(DynamicFetchQueue::new(FETCH_WORKER_COUNT)),
+            Condvar::new(),
+        ));
         let (results_tx, results_rx) = channel::<WorkerResultMsg>();
         Self::spawn_fetch_workers(
-            8,
+            FETCH_WORKER_COUNT,
             Arc::clone(&queue),
             results_tx.clone(),
             Arc::clone(&transport),
             Arc::clone(&self.on_tile_ready),
         );
+        self.monitor.replace_queue(Arc::clone(&queue));
         self.transport = transport;
         self.queue = queue;
         self.results_tx = results_tx;
@@ -3096,6 +3620,21 @@ impl NetworkTileSource {
         self.stats
     }
 
+    /// Returns a shared live telemetry handle for inspecting active worker slots,
+    /// priority queue ordering, and recent fetch completions from any thread.
+    pub fn fetch_monitor(&self) -> Arc<TileFetchMonitor> {
+        Arc::clone(&self.monitor)
+    }
+
+    /// Captures a live fetch debug snapshot directly from this source.
+    pub fn fetch_debug_snapshot(
+        &self,
+        max_queued: usize,
+        max_recent: usize,
+    ) -> TileFetchDebugSnapshot {
+        self.monitor.snapshot(max_queued, max_recent)
+    }
+
     /// Returns the number of queued tile fetch tasks waiting to start.
     pub fn pending_queue_len(&self) -> usize {
         self.queue.0.lock().map(|g| g.tasks.len()).unwrap_or(0)
@@ -3243,10 +3782,11 @@ impl NetworkTileSource {
     fn process_fetch_task(
         transport: &Arc<dyn HttpTransport>,
         task: &FetchTask,
-    ) -> Result<CachedTileData, TileError> {
+    ) -> Result<(CachedTileData, bool, usize), TileError> {
         if let Some(path) = &task.disk_cache_path {
             if path.is_file() {
                 if let Ok(bytes) = std::fs::read(path) {
+                    let nbytes = bytes.len();
                     let cached_res = if task.is_elevation {
                         Self::decode_elevation_bytes(&bytes, task.elevation_encoding)
                             .map(CachedTileData::Elevation)
@@ -3254,13 +3794,14 @@ impl NetworkTileSource {
                         Self::decode_imagery_bytes(&bytes, 256).map(CachedTileData::Imagery)
                     };
                     if let Ok(decoded) = cached_res {
-                        return Ok(decoded);
+                        return Ok((decoded, true, nbytes));
                     }
                     let _ = std::fs::remove_file(path);
                 }
             }
         }
         let bytes = transport.fetch(&task.url)?;
+        let nbytes = bytes.len();
         let decoded = if task.is_elevation {
             let elev = Self::decode_elevation_bytes(&bytes, task.elevation_encoding)?;
             CachedTileData::Elevation(elev)
@@ -3274,7 +3815,7 @@ impl NetworkTileSource {
             }
             let _ = std::fs::write(path, &bytes);
         }
-        Ok(decoded)
+        Ok((decoded, false, nbytes))
     }
 
     fn validate_decoded_imagery(img: TileImage) -> Result<TileImage, TileError> {
@@ -3412,6 +3953,7 @@ impl NetworkTileSource {
             existing.generation = gen;
             existing.provider_gen = pgen;
             existing.kind_weight = kind_weight.max(existing.kind_weight);
+            existing.is_disk_hit |= is_disk_hit;
             cv.notify_all();
             return;
         }
@@ -3432,16 +3974,19 @@ impl NetworkTileSource {
                 provider_gen: pgen,
                 url,
                 is_elevation,
+                is_disk_hit,
                 elevation_encoding: self.elevation_encoding,
                 disk_cache_path,
+                enqueued_at: Instant::now(),
             },
         );
-        cv.notify_all();
         if is_disk_hit {
             self.stats.disk_cache_hits += 1;
         } else {
             self.stats.network_requests += 1;
         }
+        guard.stats_mirror = self.stats;
+        cv.notify_all();
     }
 
     fn is_key_not_found(&self, data_key: TileDataKey) -> bool {
@@ -3541,14 +4086,17 @@ impl NetworkTileSource {
         }
     }
 
-    /// Coarse-first DEM pre-warm: when a DEM tile misses every cache, also queue its ancestors at
-    /// `z - 2`, `z - 4`, ... down to `z = 6` (skipping cached or known-missing ones) so the
-    /// visible neighbourhood always has a coarse relief blanket and never shows isolated flat
-    /// holes next to loaded tiles.
+    /// Coarse-first DEM pre-warm: when a DEM tile misses every cache, queue ancestors on the
+    /// canonical even-level ladder (`12, 10, 8, 6` strictly below `leaf.level - 1`), stopping as
+    /// soon as a resident cached ancestor is reached. Snapping to even levels prevents odd and
+    /// even leaf neighbors from downloading two duplicate DEM pyramids simultaneously.
     fn prewarm_elevation_ancestors(&mut self, leaf: TileKey, template: &str) {
-        let mut level = leaf.level;
-        while level >= ELEVATION_PREWARM_MIN_LEVEL + 2 {
-            level -= 2;
+        if leaf.level < ELEVATION_PREWARM_MIN_LEVEL + 2 {
+            return;
+        }
+        // Highest even level <= leaf.level - 2 (e.g. z15 & z14 both start at z12).
+        let mut level = (leaf.level - 2) & !1;
+        while level >= ELEVATION_PREWARM_MIN_LEVEL {
             let mut anc = leaf;
             while anc.level > level {
                 match anc.parent() {
@@ -3556,31 +4104,36 @@ impl NetworkTileSource {
                     None => return,
                 }
             }
-            if anc.level > self.elevation_max_level || self.cache.has_elevation(anc) {
-                continue;
+            if anc.level <= self.elevation_max_level {
+                if self.cache.has_elevation(anc) {
+                    break;
+                }
+                let data_key = TileDataKey::Elevation(anc);
+                let (lock, _) = &*self.queue;
+                let skip = lock
+                    .lock()
+                    .map(|g| {
+                        g.in_flight.contains(&(data_key, g.elev_provider_gen))
+                            || g.not_found_keys.contains(&(data_key, g.elev_provider_gen))
+                    })
+                    .unwrap_or(true);
+                if !skip {
+                    let disk_path = self.elevation_disk_path(anc);
+                    self.enqueue_fetch(
+                        data_key,
+                        anc,
+                        fetch_kind_weight(true, false, anc.level),
+                        template,
+                        true,
+                        disk_path,
+                        false,
+                    );
+                }
             }
-            let data_key = TileDataKey::Elevation(anc);
-            let (lock, _) = &*self.queue;
-            let skip = lock
-                .lock()
-                .map(|g| {
-                    g.in_flight.contains(&(data_key, g.elev_provider_gen))
-                        || g.not_found_keys.contains(&(data_key, g.elev_provider_gen))
-                })
-                .unwrap_or(true);
-            if skip {
-                continue;
+            if level < 2 {
+                break;
             }
-            let disk_path = self.elevation_disk_path(anc);
-            self.enqueue_fetch(
-                data_key,
-                anc,
-                fetch_kind_weight(true, false, anc.level),
-                template,
-                true,
-                disk_path,
-                false,
-            );
+            level -= 2;
         }
     }
 
@@ -3685,6 +4238,7 @@ impl TileSource for NetworkTileSource {
             guard.focus_lat = focus.lat_deg;
             guard.focus_lon = focus.lon_deg;
             guard.focus_alt_m = altitude_m.max(100.0);
+            guard.stats_mirror = self.stats;
             if guard.tasks.len() > 2048 {
                 let min_keep = guard.generation.saturating_sub(1);
                 guard.tasks.retain(|_, t| t.generation >= min_keep);
@@ -3699,11 +4253,15 @@ impl TileSource for NetworkTileSource {
             let gen = guard.generation;
             let before = guard.tasks.len();
             guard.tasks.retain(|_, t| t.generation >= gen);
-            before.saturating_sub(guard.tasks.len())
+            let dropped = before.saturating_sub(guard.tasks.len());
+            guard.last_frame_cancelled = dropped;
+            self.stats.cancelled_requests += dropped as u64;
+            guard.stats_mirror = self.stats;
+            dropped
         } else {
             0
         };
-        self.stats.cancelled_requests += cancelled as u64;
+        let _ = cancelled;
     }
 
     fn imagery(&mut self, key: TileKey) -> Result<Option<TileImage>, TileError> {
@@ -3793,6 +4351,10 @@ impl TileSource for NetworkTileSource {
 
     fn set_tile_ready_callback(&mut self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.set_on_tile_ready(cb);
+    }
+
+    fn fetch_monitor(&self) -> Option<Arc<TileFetchMonitor>> {
+        Some(Arc::clone(&self.monitor))
     }
 }
 

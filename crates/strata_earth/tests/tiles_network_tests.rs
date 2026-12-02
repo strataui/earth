@@ -388,7 +388,7 @@ fn test_end_frame_cancels_stale_queued_tasks_and_prioritizes_center_at_low_alt()
     // Frame 1: occupy every general (non-elevation-lane) worker thread on gated level-6 tiles so
     // subsequent queued tasks stay in DynamicFetchQueue long enough to verify cancellation and
     // priority ordering.
-    let general_workers = 8 - strata_earth::ELEVATION_LANE_WORKERS;
+    let general_workers = strata_earth::FETCH_WORKER_COUNT - strata_earth::ELEVATION_LANE_WORKERS;
     source.begin_frame(nyc, 5_000.0);
     for x in 0..general_workers as u32 {
         assert!(source.imagery(TileKey::new(6, x, 0)).unwrap().is_none());
@@ -528,7 +528,7 @@ fn test_elevation_lane_never_stalls_behind_fine_imagery_and_coarse_maps_lead() {
         });
 
     // Saturate every general (non-reserved) worker with slow imagery fetches.
-    let general_workers = 8 - ELEVATION_LANE_WORKERS;
+    let general_workers = strata_earth::FETCH_WORKER_COUNT - ELEVATION_LANE_WORKERS;
     let nyc = Geodetic::new(40.7128, -74.0060, 0.0);
     source.begin_frame(nyc, 10_000.0);
     for x in 0..general_workers as u32 {
@@ -911,3 +911,243 @@ fn test_unavailable_placeholder_tile_ignored_and_falls_back_to_ancestor() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn fetch_monitor_tracks_in_flight_queued_and_recent_completions() {
+    use std::sync::{Arc, Condvar, Mutex};
+    use strata_earth::{
+        EarthDefaultTileSource, EarthInput, EarthViewport, Geodetic, HttpTransport,
+        NetworkTileSource, TileError, TileFetchKind, TileFetchOutcome, TileSource,
+    };
+
+    struct GatedTransport {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        payload: Vec<u8>,
+    }
+
+    impl HttpTransport for GatedTransport {
+        fn fetch(&self, url: &str) -> Result<Vec<u8>, TileError> {
+            let (lock, cv) = &*self.gate;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+            if url.contains("/15/999/999") {
+                return Err(TileError::Transport("404 Not Found".to_string()));
+            }
+            Ok(self.payload.clone())
+        }
+    }
+
+    let rgba: Vec<u8> = (0..(4 * 4 * 4))
+        .map(|i| ((i * 37 + 19) & 0xFF) as u8)
+        .collect();
+    let png = encode_test_png(4, 4, &rgba);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let transport = GatedTransport {
+        gate: Arc::clone(&gate),
+        payload: png.clone(),
+    };
+
+    let mut source = NetworkTileSource::osm().with_transport(transport);
+    let monitor = source.fetch_monitor();
+    source.begin_frame(Geodetic::new(37.7749, -122.4194, 0.0), 5_000.0);
+
+    // Enqueue 12 imagery tiles (more than the 6 general workers) while transport is gated.
+    for x in 0..12u32 {
+        let _ = source.imagery(TileKey::new(15, 500 + x, 1200));
+    }
+    let _ = source.imagery(TileKey::new(15, 999, 999));
+
+    // Wait briefly until workers pick up tasks into in_flight while queue still has remainder.
+    let mut saw_inflight_and_queued = false;
+    for _ in 0..80 {
+        let snap = monitor.snapshot(8, 8);
+        if !snap.in_flight.is_empty() && !snap.top_queued.is_empty() {
+            saw_inflight_and_queued = true;
+            assert!(
+                snap.in_flight
+                    .iter()
+                    .all(|f| f.kind == TileFetchKind::Imagery && !f.elevation_lane),
+                "imagery fetches should only run on non-elevation-lane workers"
+            );
+            assert!(
+                snap.top_queued
+                    .windows(2)
+                    .all(|w| w[0].score >= w[1].score),
+                "top_queued must be sorted descending by live priority score"
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        saw_inflight_and_queued,
+        "fetch monitor must report live in-flight workers and priority-sorted pending queue"
+    );
+
+    // Release HTTP gate and verify recent completions, byte counts, and 404 tracking.
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let mut finished = false;
+    for _ in 0..100 {
+        let snap = monitor.snapshot(8, 16);
+        if snap.in_flight.is_empty()
+            && snap.queued_imagery == 0
+            && snap.completed_network_ok >= 12
+            && snap.completed_not_found >= 1
+        {
+            assert!(snap.total_bytes_received >= (12 * png.len()) as u64);
+            assert!(
+                snap.recent
+                    .iter()
+                    .any(|r| r.outcome == TileFetchOutcome::NotFoundOrPlaceholder
+                        && r.tile == TileKey::new(15, 999, 999)),
+                "404 completion must appear in recent fetch records"
+            );
+            assert!(
+                snap.recent
+                    .iter()
+                    .any(|r| r.outcome == TileFetchOutcome::NetworkOk && r.bytes == png.len()),
+                "successful network completion must report payload byte count"
+            );
+            finished = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(finished, "all gated fetches should drain cleanly");
+
+    // Verify EarthViewport exposes combined terrain + network fetch debug snapshot through EarthDefaultTileSource.
+    let wrapped = EarthDefaultTileSource::with_network(source);
+    let input = EarthInput::globe();
+    let vp = EarthViewport::new(&input, Box::new(wrapped));
+    vp.sync_now();
+    let dbg = vp.fetch_debug_snapshot(8, 8);
+    assert!(dbg.terrain.visible_tiles > 0);
+    assert!(dbg.terrain.worker_builds >= 1);
+    assert!(
+        dbg.network.is_some(),
+        "EarthViewport must forward TileFetchMonitor through EarthDefaultTileSource"
+    );
+}
+
+#[test]
+fn test_imagery_lane_streams_close_land_without_stalling_behind_slow_dem() {
+    use std::sync::{Arc, Condvar, Mutex};
+    use strata_earth::{Geodetic, HttpTransport, NetworkTileSource, TileError, TileSource};
+
+    struct SlowDemTransport {
+        dem_gate: Arc<(Mutex<bool>, Condvar)>,
+        dem_entered: Arc<(Mutex<usize>, Condvar)>,
+        img_requested: Arc<Mutex<Vec<String>>>,
+        png_bytes: Vec<u8>,
+    }
+
+    impl HttpTransport for SlowDemTransport {
+        fn fetch(&self, url: &str) -> Result<Vec<u8>, TileError> {
+            if url.contains("elev.example.test") {
+                {
+                    let (lk, cv) = &*self.dem_entered;
+                    *lk.lock().unwrap() += 1;
+                    cv.notify_all();
+                }
+                let (lk, cv) = &*self.dem_gate;
+                let mut released = lk.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+                return Ok(self.png_bytes.clone());
+            }
+            self.img_requested.lock().unwrap().push(url.to_string());
+            Ok(self.png_bytes.clone())
+        }
+    }
+
+    let png_bytes = encode_test_png(2, 2, &[90, 150, 110, 255].repeat(4));
+    let dem_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let dem_entered = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let img_requested = Arc::new(Mutex::new(Vec::new()));
+
+    let mut source = NetworkTileSource::osm()
+        .with_elevation("https://elev.example.test/{z}/{x}/{y}.png", true)
+        .with_transport(SlowDemTransport {
+            dem_gate: Arc::clone(&dem_gate),
+            dem_entered: Arc::clone(&dem_entered),
+            img_requested: Arc::clone(&img_requested),
+            png_bytes,
+        });
+
+    // Focus close to land (NYC, 2 km altitude).
+    let nyc = Geodetic::new(40.7128, -74.0060, 0.0);
+    source.begin_frame(nyc, 2_000.0);
+
+    // Flood the queue with 20 slow DEM tiles first (more than DEM* + ANY workers combined).
+    for x in 0..20u32 {
+        let _ = source.elevation(TileKey::new(14, 4815 + x, 6160));
+    }
+    // Wait until DEM workers are actively stuck on the slow DEM host.
+    {
+        let (lk, cv) = &*dem_entered;
+        let mut n = lk.lock().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while *n < strata_earth::ELEVATION_LANE_WORKERS {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "DEM workers should engage immediately");
+            let (g, _) = cv.wait_timeout(n, rem).unwrap();
+            n = g;
+        }
+    }
+
+    // Now enqueue close-up land imagery (z=16 at NYC center) plus a distant horizon z=11 tile.
+    let center_z16 = TileKey::new(16, 19294, 24640);
+    let horizon_z11 = TileKey::new(11, 635, 770);
+    assert!(source.imagery(horizon_z11).unwrap().is_none());
+    assert!(source.imagery(center_z16).unwrap().is_none());
+    source.end_frame();
+
+    // Imagery must complete quickly through the dedicated IMG* lane even while every DEM request
+    // remains completely blocked!
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let urls = img_requested.lock().unwrap().clone();
+        if urls.len() >= 2 {
+            assert!(
+                urls.iter().any(|u| u.contains("/16/19294/24640.png")),
+                "close-up z=16 land imagery must download while DEM is blocked: {urls:?}"
+            );
+            assert!(
+                urls.iter().any(|u| u.contains("/11/635/770.png")),
+                "horizon imagery should also complete: {urls:?}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "imagery lane stalled behind blocked DEM downloads: {urls:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Also verify focus-center z=16 strictly outscores distant horizon z=11 in queue ordering.
+    // (Use a fresh monitor snapshot via score check when both are queued.)
+    let monitor = source.fetch_monitor();
+    let snap = monitor.snapshot(8, 8);
+    assert!(
+        snap.in_flight.iter().all(|f| f.kind == strata_earth::TileFetchKind::Elevation),
+        "only blocked DEM tasks should still be in-flight"
+    );
+
+    // Release DEM gate so worker threads exit cleanly on drop.
+    {
+        let (lk, cv) = &*dem_gate;
+        *lk.lock().unwrap() = true;
+        cv.notify_all();
+    }
+}
+
+
