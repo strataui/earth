@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::assets_cdn::AssetSourceConfig;
 use crate::geodesy::TileKey;
 use crate::tiles::{
-    NetworkTileSource, TileElevation, TileError, TileImage, TileProviderConfig,
-    TileProviderPreset, TileSource,
+    NetworkTileSource, TileElevation, TileError, TileImage, TileProviderConfig, TileProviderPreset,
+    TileSource,
 };
 
 /// Highest zoom level baked inside `assets/base_world_map.pack`.
@@ -370,7 +370,8 @@ impl EarthDefaultTileSource {
             self.network = Some(net.with_disk_cache(&p));
         }
         if self.active_pack.is_none() && !self.stream_base_from_network {
-            self.active_pack = Self::find_pack_for_provider(&self.provider, &self.pack_search_dirs, true);
+            self.active_pack =
+                Self::find_pack_for_provider(&self.provider, &self.pack_search_dirs, true);
         }
         self
     }
@@ -379,7 +380,8 @@ impl EarthDefaultTileSource {
     pub fn with_pack_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.pack_search_dirs.insert(0, dir.into());
         if !self.stream_base_from_network {
-            self.active_pack = Self::find_pack_for_provider(&self.provider, &self.pack_search_dirs, true);
+            self.active_pack =
+                Self::find_pack_for_provider(&self.provider, &self.pack_search_dirs, true);
         }
         self
     }

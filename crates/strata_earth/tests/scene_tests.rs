@@ -230,7 +230,10 @@ fn scene_build_is_deterministic() {
         let mut source = source_for(&keys, &solid_tile(10, 20, 30));
         let mut scene = EarthScene::new();
         scene.build(&input, &mut source);
-        ((*built_scene3d(&scene, input.viewport)).clone(), scene.stats())
+        (
+            (*built_scene3d(&scene, input.viewport)).clone(),
+            scene.stats(),
+        )
     };
     let (a, a_stats) = make();
     let (b, b_stats) = make();
@@ -1134,7 +1137,11 @@ fn test_world_mesh_eviction_on_remove_clear_replace_and_set_polyline_points() {
     };
     let eye = strata_render::camera64::DVec3::new(0.0, 0.0, 7_000_000.0);
     let _ = world.compile_retained(eye, 900.0, 55.0, false, morph, &|_, _| 0.0);
-    assert_eq!(world.mesh_count(), 2, "two distinct meshes should be resident");
+    assert_eq!(
+        world.mesh_count(),
+        2,
+        "two distinct meshes should be resident"
+    );
 
     // Mutate polyline points and radius in place without leaking old mesh
     let pts2 = vec![
@@ -1196,8 +1203,7 @@ fn test_polyline_25d_pan_zero_rebuild_and_2d_wrapped_altitude_parity() {
         map_2d_morph: 0.0,
         projection: TileProjection::default(),
     };
-    let (assets_a, insts_a) =
-        world.compile_retained(eye, 900.0, 55.0, false, morph_a, &|_, _| 0.0);
+    let (assets_a, insts_a) = world.compile_retained(eye, 900.0, 55.0, false, morph_a, &|_, _| 0.0);
     assert_eq!(assets_a.len(), 1);
     assert_eq!(insts_a.len(), 1);
 
@@ -1208,8 +1214,7 @@ fn test_polyline_25d_pan_zero_rebuild_and_2d_wrapped_altitude_parity() {
         map_2d_morph: 0.0,
         projection: TileProjection::default(),
     };
-    let (assets_b, insts_b) =
-        world.compile_retained(eye, 900.0, 55.0, false, morph_b, &|_, _| 0.0);
+    let (assets_b, insts_b) = world.compile_retained(eye, 900.0, 55.0, false, morph_b, &|_, _| 0.0);
     assert!(
         std::sync::Arc::ptr_eq(&assets_a[0], &assets_b[0]),
         "2.5D camera pan must not rebuild polyline tube mesh asset"
@@ -1398,8 +1403,11 @@ fn test_transparent_objects_sorted_back_to_front_and_albedo_texture_propagated()
         EarthObject::new(far_pos, EarthGeometry::cube(100.0))
             .with_material(EarthMaterial::standard(Color::rgba(0, 255, 0, 128))),
     );
-    let tex_mat = EarthMaterial::standard(Color::rgba(255, 255, 255, 255))
-        .with_albedo_rgba8(1, 1, vec![10, 20, 30, 255]);
+    let tex_mat = EarthMaterial::standard(Color::rgba(255, 255, 255, 255)).with_albedo_rgba8(
+        1,
+        1,
+        vec![10, 20, 30, 255],
+    );
     let _opaque_id = world
         .spawn(EarthObject::new(opaque_pos, EarthGeometry::cube(100.0)).with_material(tex_mat));
 
@@ -1411,8 +1419,7 @@ fn test_transparent_objects_sorted_back_to_front_and_albedo_texture_propagated()
         map_2d_morph: 0.0,
         projection: TileProjection::default(),
     };
-    let (_assets, instances) =
-        world.compile_retained(eye, 900.0, 55.0, false, morph, &|_, _| 0.0);
+    let (_assets, instances) = world.compile_retained(eye, 900.0, 55.0, false, morph, &|_, _| 0.0);
     assert_eq!(instances.len(), 3);
     // Opaque object must come first and carry its albedo texture
     assert!((instances[0].base_color[3] - 1.0).abs() < 1e-4);
@@ -1561,7 +1568,8 @@ fn test_open_meteo_500hpa_url_and_offline_failure_backoff() {
 }
 
 #[test]
-fn test_above_ground_cloud_ceiling_optics_gpu_buildings_graticule_object_labels_and_earth_view_setters() {
+fn test_above_ground_cloud_ceiling_optics_gpu_buildings_graticule_object_labels_and_earth_view_setters(
+) {
     use strata_earth::{
         BuildingFootprint, CloudCeiling, EarthGeometry, EarthObject, EarthPluginRegistry,
         EarthViewport, GeoPosition, MemoryBuildingSource, MemoryTileSource, RetainedTerrainBuilder,
@@ -1804,4 +1812,3 @@ fn test_pinned_shared_mesh_survives_despawn_respawn_and_set_pose() {
     assert!(world.unregister_mesh(shared_prim));
     assert_eq!(world.mesh_count(), 0);
 }
-

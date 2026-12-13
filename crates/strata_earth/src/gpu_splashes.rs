@@ -874,7 +874,11 @@ impl CliffSplashDeviceState {
     }
 
     fn ensure_pool(&mut self, device: &wgpu::Device, max_particles: u32) {
-        if self.pool.as_ref().is_some_and(|p| p.max_particles == max_particles) {
+        if self
+            .pool
+            .as_ref()
+            .is_some_and(|p| p.max_particles == max_particles)
+        {
             return;
         }
         let sim_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -965,7 +969,12 @@ impl CliffSplashDeviceState {
             return;
         };
 
-        self.ensure_pipelines(ctx.device, ctx.color_format, ctx.depth_format, ctx.sample_count);
+        self.ensure_pipelines(
+            ctx.device,
+            ctx.color_format,
+            ctx.depth_format,
+            ctx.sample_count,
+        );
         let budget = cliff_splash_particle_budget(input.quality);
         self.ensure_pool(ctx.device, budget);
 
@@ -985,7 +994,11 @@ impl CliffSplashDeviceState {
                 self.need_particle_reset = true;
             }
             let c_frame = LocalFrame::at(c_lat, c_lon);
-            self.anchor_up = [c_frame.up.x as f32, c_frame.up.y as f32, c_frame.up.z as f32];
+            self.anchor_up = [
+                c_frame.up.x as f32,
+                c_frame.up.y as f32,
+                c_frame.up.z as f32,
+            ];
 
             let mut ebytes = Vec::with_capacity(emitter_count * 64);
             for em in relief.cliff_emitters.iter().take(emitter_count) {
@@ -1054,7 +1067,12 @@ impl CliffSplashDeviceState {
         );
         push_vec4(
             &mut pbytes,
-            [wind_ecef.x as f32, wind_ecef.y as f32, wind_ecef.z as f32, 0.0],
+            [
+                wind_ecef.x as f32,
+                wind_ecef.y as f32,
+                wind_ecef.z as f32,
+                0.0,
+            ],
         );
         push_vec4(
             &mut pbytes,
@@ -1088,7 +1106,12 @@ impl CliffSplashDeviceState {
         {
             return;
         }
-        self.ensure_pipelines(ctx.device, ctx.color_format, ctx.depth_format, ctx.sample_count);
+        self.ensure_pipelines(
+            ctx.device,
+            ctx.color_format,
+            ctx.depth_format,
+            ctx.sample_count,
+        );
         let Some(ref pool) = self.pool else {
             return;
         };
@@ -1124,7 +1147,11 @@ impl CliffSplashDeviceState {
                 anchor_rel[0],
                 anchor_rel[1],
                 anchor_rel[2],
-                if ctx.scene_depth_view.is_some() { 1.0 } else { 0.0 },
+                if ctx.scene_depth_view.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
             ],
         );
         push_vec4(
@@ -1138,15 +1165,30 @@ impl CliffSplashDeviceState {
         );
         push_vec4(
             ub,
-            [cam_up[0], cam_up[1], cam_up[2], (1.0 - input.map_2d_morph * 4.0).clamp(0.0, 1.0)],
+            [
+                cam_up[0],
+                cam_up[1],
+                cam_up[2],
+                (1.0 - input.map_2d_morph * 4.0).clamp(0.0, 1.0),
+            ],
         );
         push_vec4(
             ub,
-            [ctx.camera.sun_dir[0], ctx.camera.sun_dir[1], ctx.camera.sun_dir[2], sun_elev],
+            [
+                ctx.camera.sun_dir[0],
+                ctx.camera.sun_dir[1],
+                ctx.camera.sun_dir[2],
+                sun_elev,
+            ],
         );
         push_vec4(
             ub,
-            [ctx.camera.sun_color[0], ctx.camera.sun_color[1], ctx.camera.sun_color[2], 0.0],
+            [
+                ctx.camera.sun_color[0],
+                ctx.camera.sun_color[1],
+                ctx.camera.sun_color[2],
+                0.0,
+            ],
         );
         push_vec4(
             ub,
@@ -1207,10 +1249,12 @@ impl CliffSplashDeviceState {
 mod tests {
     use super::*;
     use crate::ocean::CliffSplashEmitter;
-    use strata_render::gpu_ext::GpuSceneExtension;
-    use strata_render::scene3d::{RetainedCameraUniforms, RetainedScene3D, RetainedTerrainFrame, Scene3D};
-    use strata_render::Wgpu3DRenderer;
     use std::sync::Mutex;
+    use strata_render::gpu_ext::GpuSceneExtension;
+    use strata_render::scene3d::{
+        RetainedCameraUniforms, RetainedScene3D, RetainedTerrainFrame, Scene3D,
+    };
+    use strata_render::Wgpu3DRenderer;
 
     struct StandaloneSplashExt {
         pass: GpuCliffSplashPass,

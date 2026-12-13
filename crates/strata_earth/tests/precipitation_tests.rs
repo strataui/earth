@@ -5,9 +5,9 @@ use strata_earth::{
     moist_adiabatic_lapse_rate_k_per_km, parse_open_meteo_sounding_json, wet_bulb_temp_c,
     AtmosphereConfig, AtmosphereQuery, CloudCeiling, EarthCamera, EarthInput, EarthViewport,
     FnTemperatureProvider, Geodetic, LapseRateModel, MemoryTileSource,
-    OpenMeteoTemperatureProvider, ParticleBillboard, PrecipitationConfig,
-    PrecipitationEvalContext, PrecipitationLayer, PrecipitationMode, PrecipitationPlugin,
-    RetainedTerrainBuilder, StaticAtmosphereProvider, TemperatureAnchor, TemperatureProvider,
+    OpenMeteoTemperatureProvider, ParticleBillboard, PrecipitationConfig, PrecipitationEvalContext,
+    PrecipitationLayer, PrecipitationMode, PrecipitationPlugin, RetainedTerrainBuilder,
+    StaticAtmosphereProvider, TemperatureAnchor, TemperatureProvider,
 };
 use strata_layout::Rect;
 use strata_render::scene3d::{RetainedParticleBillboard, RetainedParticleSprite};
@@ -37,9 +37,15 @@ fn isa_and_moist_adiabatic_lapse_rates_and_wet_bulb_are_physically_accurate() {
     // Sea-level ISA pressure = 1013.25 hPa, ~540 hPa at 5 km, ~226 hPa at 11 km tropopause.
     assert!((isa_pressure_hpa(0.0) - 1013.25).abs() < 0.01);
     let p_5km = isa_pressure_hpa(5_000.0);
-    assert!(p_5km > 530.0 && p_5km < 550.0, "expected ~540 hPa at 5km, got {p_5km}");
+    assert!(
+        p_5km > 530.0 && p_5km < 550.0,
+        "expected ~540 hPa at 5km, got {p_5km}"
+    );
     let p_11km = isa_pressure_hpa(11_000.0);
-    assert!(p_11km > 220.0 && p_11km < 235.0, "expected ~226 hPa at 11km, got {p_11km}");
+    assert!(
+        p_11km > 220.0 && p_11km < 235.0,
+        "expected ~226 hPa at 11km, got {p_11km}"
+    );
 
     // Moist adiabatic lapse rate is gentler in warm tropical air (~4-5 K/km) and approaches dry adiabatic (~9 K/km) when very cold.
     let moist_warm = moist_adiabatic_lapse_rate_k_per_km(25.0, 1000.0);
@@ -56,8 +62,14 @@ fn isa_and_moist_adiabatic_lapse_rates_and_wet_bulb_are_physically_accurate() {
     // Wet-bulb temperature equals dry-bulb at ~100% RH and cools strictly below dry-bulb at lower RH.
     let tw_sat = wet_bulb_temp_c(10.0, 1.0);
     let tw_dry = wet_bulb_temp_c(10.0, 0.35);
-    assert!((tw_sat - 10.0).abs() < 0.35, "saturated Tw near T: {tw_sat}");
-    assert!(tw_dry < 4.5, "dry air evaporative cooling expected <4.5C, got {tw_dry}");
+    assert!(
+        (tw_sat - 10.0).abs() < 0.35,
+        "saturated Tw near T: {tw_sat}"
+    );
+    assert!(
+        tw_dry < 4.5,
+        "dry air evaporative cooling expected <4.5C, got {tw_dry}"
+    );
 
     // ISA standard column with base_temp_c = +15°C at SeaLevel:
     // At 2,000 m MSL -> +15 - 6.5 * 2 = +2.0°C; above 11 km tropopause -> isothermal.
@@ -152,7 +164,10 @@ fn precipitation_phase_transitions_smoothly_from_rain_through_sleet_to_snow() {
         }
         prev_snow = phase.snow;
     }
-    assert!(saw_sleet, "melting band must emit sleet/mixed transition phase");
+    assert!(
+        saw_sleet,
+        "melting band must emit sleet/mixed transition phase"
+    );
 }
 
 #[test]
@@ -263,26 +278,33 @@ fn custom_2d_texture_sprite_and_custom_evaluator_function_drive_gpu_layers() {
     let mut src = MemoryTileSource::new();
 
     // Install a custom functional precipitation evaluator returning a custom 2D RGBA8 texture sprite.
-    let tex_rgba = Arc::new(vec![255, 190, 210, 255, 255, 190, 210, 255, 255, 190, 210, 255, 255, 190, 210, 255]);
+    let tex_rgba = Arc::new(vec![
+        255, 190, 210, 255, 255, 190, 210, 255, 255, 190, 210, 255, 255, 190, 210, 255,
+    ]);
     let tex_for_eval = Arc::clone(&tex_rgba);
-    let evaluator = Arc::new(move |ctx: &PrecipitationEvalContext<'_>| -> Vec<PrecipitationLayer> {
-        if ctx.cloud_envelope <= 0.01 {
-            return Vec::new();
-        }
-        vec![PrecipitationLayer::custom_texture(
-            0xC057_0001,
-            2,
-            2,
-            Arc::clone(&tex_for_eval),
-            ctx.intensity,
-        )
-        .with_speed(4.5)
-        .with_max_particles(900)]
-    });
+    let evaluator = Arc::new(
+        move |ctx: &PrecipitationEvalContext<'_>| -> Vec<PrecipitationLayer> {
+            if ctx.cloud_envelope <= 0.01 {
+                return Vec::new();
+            }
+            vec![PrecipitationLayer::custom_texture(
+                0xC057_0001,
+                2,
+                2,
+                Arc::clone(&tex_for_eval),
+                ctx.intensity,
+            )
+            .with_speed(4.5)
+            .with_max_particles(900)]
+        },
+    );
 
-    assert!(builder.plugins().with_plugin_mut::<PrecipitationPlugin, _>("precipitation", |p| {
-        p.set_evaluator(evaluator);
-    }).is_some());
+    assert!(builder
+        .plugins()
+        .with_plugin_mut::<PrecipitationPlugin, _>("precipitation", |p| {
+            p.set_evaluator(evaluator);
+        })
+        .is_some());
 
     let input = low_alt_input(35.68, 139.76, 500.0);
     let (frame, _) = builder.build_frame(&input, &mut src, 1, true);
@@ -292,10 +314,10 @@ fn custom_2d_texture_sprite_and_custom_evaluator_function_drive_gpu_layers() {
         RetainedParticleSprite::Textured(0xC057_0001)
     );
     assert!(
-        frame
-            .particle_textures
-            .iter()
-            .any(|t| t.id == 0xC057_0001 && t.width == 2 && t.height == 2 && t.rgba8.as_slice() == tex_rgba.as_slice()),
+        frame.particle_textures.iter().any(|t| t.id == 0xC057_0001
+            && t.width == 2
+            && t.height == 2
+            && t.rgba8.as_slice() == tex_rgba.as_slice()),
         "custom 2D particle texture must be attached to RetainedTerrainFrame::particle_textures"
     );
 

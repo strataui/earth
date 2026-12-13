@@ -194,9 +194,11 @@ impl Default for BaseWeatherConfig {
 impl BaseWeatherConfig {
     /// Evaluates the static analytical [`WeatherSnapshot`] at `query`.
     pub fn evaluate(&self, query: WeatherQuery) -> WeatherSnapshot {
-        let mut atmo = self
-            .atmosphere
-            .evaluate(query.lat_deg, query.altitude_msl_m, query.ground_elevation_m);
+        let mut atmo = self.atmosphere.evaluate(
+            query.lat_deg,
+            query.altitude_msl_m,
+            query.ground_elevation_m,
+        );
         atmo.wind_mps = Some(self.wind.to_enu_mps());
         let snap = WeatherSnapshot {
             atmosphere: atmo,
@@ -325,7 +327,11 @@ impl OpenMeteoWeatherReport {
     }
 
     /// Evaluates a complete [`WeatherSnapshot`] at `query`.
-    pub fn to_snapshot(&self, query: WeatherQuery, fallback: &BaseWeatherConfig) -> WeatherSnapshot {
+    pub fn to_snapshot(
+        &self,
+        query: WeatherQuery,
+        fallback: &BaseWeatherConfig,
+    ) -> WeatherSnapshot {
         let mut atmo = self.sounding.to_sample(
             AtmosphereQuery {
                 lat_deg: query.lat_deg,
@@ -364,10 +370,9 @@ impl OpenMeteoWeatherReport {
         let storm_darkness = (wmo_storm.max(self.cloud_cover * 0.48)
             + (precip_intensity * 0.32).min(0.45))
         .clamp(0.0, 1.0);
-        let visibility_m = (32_000.0
-            - self.cloud_cover * 6_000.0
-            - precip_intensity.min(1.5) * 16_000.0)
-            .clamp(1_000.0, 35_000.0);
+        let visibility_m =
+            (32_000.0 - self.cloud_cover * 6_000.0 - precip_intensity.min(1.5) * 16_000.0)
+                .clamp(1_000.0, 35_000.0);
 
         let snap = WeatherSnapshot {
             atmosphere: atmo,
@@ -674,10 +679,7 @@ impl OpenMeteoWeatherProvider {
                     return;
                 }
             }
-            if guard
-                .global_backoff_until
-                .is_some_and(|until| now < until)
-            {
+            if guard.global_backoff_until.is_some_and(|until| now < until) {
                 return;
             }
             if guard

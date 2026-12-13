@@ -3,6 +3,7 @@
 // unified weather API controls, GPU ocean waves/coastal surf, and live raycast 3D placement.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use strata::platform::KeyCode;
@@ -15,8 +16,8 @@ use strata_earth::{
     EarthOrbitController, EarthQualityPreset, EarthView, EarthViewMode, GeoPosition,
     LocalAtmosphereConfig, LocalFrame, OceanWavesConfig, PrecipitationConfig, PrecipitationMode,
     ShipModelAsset, ShipModelQuality, ShipsConfig, ShipsPlugin, SpaceEnvironmentConfig,
-    SunDirectionMode, TileFetchKind, TileFetchOutcome, TileProviderPreset, WeatherConfig,
-    WeatherSnapshot, WindVector, LOCAL_TRANSITION_RANGE_M,
+    SunDirectionMode, TileFetchKind, TileFetchOutcome, TileProviderConfig, TileProviderPreset,
+    WeatherConfig, WeatherSnapshot, WindVector, LOCAL_TRANSITION_RANGE_M,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,22 +249,39 @@ fn apply_sun_demo_mode(
             sp.custom_moon_dir = None;
         }
         SunDemoMode::LocalNoon => {
-            sp.sun_direction =
-                SunDirectionMode::CustomEcef(dir_from_local_az_el(lat_deg, lon_deg, heading_deg + 115.0, 50.0));
+            sp.sun_direction = SunDirectionMode::CustomEcef(dir_from_local_az_el(
+                lat_deg,
+                lon_deg,
+                heading_deg + 115.0,
+                50.0,
+            ));
             sp.custom_moon_dir = None;
         }
         SunDemoMode::GoldenSunset => {
             // Places low golden Sun +8.5° above horizon slightly ahead-left of camera view for an
             // unobstructed visible Sun disc, Mie aureole, long mountain shadows, and golden ocean glitter!
-            sp.sun_direction =
-                SunDirectionMode::CustomEcef(dir_from_local_az_el(lat_deg, lon_deg, heading_deg - 14.0, 8.5));
+            sp.sun_direction = SunDirectionMode::CustomEcef(dir_from_local_az_el(
+                lat_deg,
+                lon_deg,
+                heading_deg - 14.0,
+                8.5,
+            ));
             sp.custom_moon_dir = None;
         }
         SunDemoMode::StarryNight => {
             // Places Sun -28° below local horizon and Moon +8.0° ahead-left for 2.5D stars + moonlight!
-            sp.sun_direction =
-                SunDirectionMode::CustomEcef(dir_from_local_az_el(lat_deg, lon_deg, heading_deg + 180.0, -28.0));
-            sp.custom_moon_dir = Some(dir_from_local_az_el(lat_deg, lon_deg, heading_deg - 14.0, 8.0));
+            sp.sun_direction = SunDirectionMode::CustomEcef(dir_from_local_az_el(
+                lat_deg,
+                lon_deg,
+                heading_deg + 180.0,
+                -28.0,
+            ));
+            sp.custom_moon_dir = Some(dir_from_local_az_el(
+                lat_deg,
+                lon_deg,
+                heading_deg - 14.0,
+                8.0,
+            ));
         }
         SunDemoMode::OrbitalCycle => {
             let _ = sim_s;
@@ -397,8 +415,8 @@ fn format_atmo_status(
     sample: Option<AtmosphereSample>,
     weather_snap: Option<WeatherSnapshot>,
 ) -> Option<String> {
-    let active_precip = cfg.enabled
-        || weather_snap.is_some_and(|w| w.precipitation_intensity > 0.02);
+    let active_precip =
+        cfg.enabled || weather_snap.is_some_and(|w| w.precipitation_intensity > 0.02);
     if !active_precip && !ocean.enabled {
         return None;
     }
@@ -471,6 +489,315 @@ where
         >
             <span>{label}</span>
         </button>
+    }
+}
+
+fn seed_provider_api_keys_from_env() -> HashMap<TileProviderPreset, String> {
+    let mut keys = HashMap::new();
+    if let Ok(tok) = std::env::var("MAPBOX_ACCESS_TOKEN") {
+        let trimmed = tok.trim().to_string();
+        if !trimmed.is_empty() {
+            keys.insert(TileProviderPreset::MapboxSatellite, trimmed.clone());
+            keys.insert(TileProviderPreset::MapboxStreets, trimmed);
+        }
+    }
+    if let Ok(tok) = std::env::var("MAPTILER_API_KEY") {
+        let trimmed = tok.trim().to_string();
+        if !trimmed.is_empty() {
+            keys.insert(TileProviderPreset::MapTilerSatellite, trimmed);
+        }
+    }
+    keys
+}
+
+fn apply_provider_with_saved_key(
+    earth: &EarthView,
+    preset: TileProviderPreset,
+    keys: &HashMap<TileProviderPreset, String>,
+) {
+    let mut cfg = TileProviderConfig::preset(preset);
+    if preset.requires_api_key() {
+        if let Some(saved) = keys.get(&preset) {
+            let trimmed = saved.trim();
+            if !trimmed.is_empty() {
+                cfg = cfg.with_api_key(trimmed.to_string());
+            }
+        }
+    }
+    earth.set_tile_provider(cfg);
+}
+
+fn render_provider_dropdown_menu(
+    cur_preset: TileProviderPreset,
+    earth: &EarthView,
+    active_preset: &Signal<TileProviderPreset>,
+    menu_open: &Signal<bool>,
+    api_keys: &Rc<RefCell<HashMap<TileProviderPreset, String>>>,
+) -> View {
+    const SECTIONS: &[(&str, &[TileProviderPreset])] = &[
+        (
+            "SATELLITE",
+            &[
+                TileProviderPreset::ArcGisWorldImagery,
+                TileProviderPreset::GoogleSatellite,
+                TileProviderPreset::GoogleHybrid,
+                TileProviderPreset::BingAerial,
+                TileProviderPreset::EoxSentinel2Cloudless,
+            ],
+        ),
+        (
+            "API KEY PROVIDERS",
+            &[
+                TileProviderPreset::MapboxSatellite,
+                TileProviderPreset::MapboxStreets,
+                TileProviderPreset::MapTilerSatellite,
+            ],
+        ),
+        (
+            "STREET & TOPO",
+            &[
+                TileProviderPreset::OpenStreetMap,
+                TileProviderPreset::ArcGisWorldTopo,
+                TileProviderPreset::ArcGisWorldStreet,
+                TileProviderPreset::OpenTopoMap,
+                TileProviderPreset::CartoVoyager,
+                TileProviderPreset::CartoDarkMatter,
+                TileProviderPreset::GoogleRoadmap,
+            ],
+        ),
+    ];
+
+    let keys_snap = api_keys.borrow().clone();
+    let mut section_nodes: Vec<View> = Vec::with_capacity(SECTIONS.len());
+    for &(title, presets) in SECTIONS {
+        let mut items: Vec<View> = Vec::with_capacity(presets.len());
+        for &preset in presets {
+            let is_selected = preset == cur_preset;
+            let has_key = keys_snap
+                .get(&preset)
+                .map(|k| !k.trim().is_empty())
+                .unwrap_or(false);
+            let e_pick = earth.clone();
+            let preset_sig = active_preset.clone();
+            let open_sig = menu_open.clone();
+            let keys_pick = Rc::clone(api_keys);
+
+            let row_cls = if is_selected {
+                "w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-indigo-600/85 text-white text-[11px] font-medium cursor-pointer select-none text-left"
+            } else {
+                "w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-neutral-200 hover:bg-neutral-800/90 text-[11px] font-medium cursor-pointer select-none text-left"
+            };
+            let badge = if preset.requires_api_key() {
+                if has_key {
+                    rsx! {
+                        <span class="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[9px] font-mono">
+                            "KEY OK"
+                        </span>
+                    }
+                } else {
+                    rsx! {
+                        <span class="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 text-[9px] font-mono">
+                            "KEY"
+                        </span>
+                    }
+                }
+            } else if preset == TileProviderPreset::EoxSentinel2Cloudless {
+                rsx! {
+                    <span class="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/35 text-sky-300 text-[9px] font-mono">
+                        "1-SRC"
+                    </span>
+                }
+            } else {
+                View::new(strata_dom::NodeBlueprint::fragment(Vec::new()))
+            };
+
+            items.push(rsx! {
+                <button
+                    key={format!("provider-opt-{}", preset.id())}
+                    data-provider-option={preset.id()}
+                    class={row_cls}
+                    onclick={move |ev: strata_dom::Event| {
+                        ev.stop_propagation();
+                        preset_sig.set(preset);
+                        open_sig.set(false);
+                        apply_provider_with_saved_key(&e_pick, preset, &keys_pick.borrow());
+                    }}
+                >
+                    <span>{preset.display_name()}</span>
+                    {badge}
+                </button>
+            });
+        }
+        section_nodes.push(rsx! {
+            <div class="flex flex-col gap-0.5">
+                <div class="px-2 pt-1.5 pb-0.5 text-[9px] font-mono font-semibold text-neutral-500 select-none">
+                    <span>{title}</span>
+                </div>
+                {items}
+            </div>
+        });
+    }
+
+    rsx! {
+        <div
+            data-earth-provider-menu="true"
+            class="w-[228px] max-h-[420px] overflow-y-auto p-1.5 rounded-xl bg-neutral-950/95 border border-neutral-700/90 flex flex-col gap-1"
+            onmousedown={|ev: strata_dom::Event| ev.stop_propagation()}
+        >
+            {section_nodes}
+        </div>
+    }
+}
+
+fn render_api_key_bar(
+    cur_preset: TileProviderPreset,
+    earth: &EarthView,
+    active_preset: &Signal<TileProviderPreset>,
+    api_keys: &Rc<RefCell<HashMap<TileProviderPreset, String>>>,
+    api_key_rev: &Signal<u64>,
+    clear_epoch: &Signal<u64>,
+) -> View {
+    if !cur_preset.requires_api_key() {
+        return View::new(strata_dom::NodeBlueprint::fragment(Vec::new()));
+    }
+
+    let _rev = api_key_rev.get();
+    let cur_clear_epoch = clear_epoch.get();
+    let saved_key = api_keys
+        .borrow()
+        .get(&cur_preset)
+        .cloned()
+        .unwrap_or_default();
+    let active_cfg = earth.tile_provider();
+    let key_applied = active_cfg.id == cur_preset.id() && active_cfg.has_api_key();
+
+    let status_badge = if key_applied {
+        rsx! {
+            <span class="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[9px] font-mono select-none">
+                "ACTIVE"
+            </span>
+        }
+    } else if !saved_key.trim().is_empty() {
+        rsx! {
+            <span class="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/40 text-sky-300 text-[9px] font-mono select-none">
+                "UNAPPLIED"
+            </span>
+        }
+    } else {
+        rsx! {
+            <span class="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 text-[9px] font-mono select-none">
+                "KEY REQUIRED"
+            </span>
+        }
+    };
+
+    let input_id = format!("earth-api-key-{}-{cur_clear_epoch}", cur_preset.id());
+    let placeholder = cur_preset.api_key_placeholder();
+
+    let keys_input = Rc::clone(api_keys);
+    let keys_enter = Rc::clone(api_keys);
+    let earth_enter = earth.clone();
+    let rev_enter = api_key_rev.clone();
+
+    let keys_blur = Rc::clone(api_keys);
+    let earth_blur = earth.clone();
+    let preset_blur = active_preset.clone();
+    let rev_blur = api_key_rev.clone();
+
+    let keys_apply = Rc::clone(api_keys);
+    let earth_apply = earth.clone();
+    let rev_apply = api_key_rev.clone();
+
+    let keys_clear = Rc::clone(api_keys);
+    let earth_clear = earth.clone();
+    let rev_clear = api_key_rev.clone();
+    let clear_sig = clear_epoch.clone();
+
+    rsx! {
+        <div
+            data-earth-api-key-bar="true"
+            class="w-full pt-1.5 mt-1 border-t border-neutral-800/90 flex flex-col gap-1.5"
+            onmousedown={|ev: strata_dom::Event| ev.stop_propagation()}
+        >
+            <div class="flex items-center justify-between gap-2">
+                <span class="text-[10px] font-mono text-neutral-400 select-none">
+                    {format!("{} API Key (saved in RAM)", cur_preset.display_name())}
+                </span>
+                {status_badge}
+            </div>
+            <div class="flex items-center gap-1.5">
+                <input
+                    id={input_id.clone()}
+                    key={input_id}
+                    type="text"
+                    value={saved_key}
+                    placeholder={placeholder}
+                    class="flex-1 min-w-[200px] h-[28px] px-2.5 rounded-lg bg-neutral-900 border border-neutral-700/80 text-neutral-100 placeholder-neutral-500 text-[11px] font-mono outline-none"
+                    oninput={move |val: String| {
+                        keys_input.borrow_mut().insert(cur_preset, val);
+                    }}
+                    onkeydown={move |ev: strata_dom::Event| {
+                        ev.stop_propagation();
+                        if ev.key == "Enter" {
+                            apply_provider_with_saved_key(
+                                &earth_enter,
+                                cur_preset,
+                                &keys_enter.borrow(),
+                            );
+                            rev_enter.set(rev_enter.untracked_get().wrapping_add(1));
+                        }
+                    }}
+                    onblur={move |_| {
+                        if preset_blur.untracked_get() == cur_preset {
+                            let has_saved = keys_blur
+                                .borrow()
+                                .get(&cur_preset)
+                                .is_some_and(|k| !k.trim().is_empty());
+                            if has_saved {
+                                apply_provider_with_saved_key(
+                                    &earth_blur,
+                                    cur_preset,
+                                    &keys_blur.borrow(),
+                                );
+                                rev_blur.set(rev_blur.untracked_get().wrapping_add(1));
+                            }
+                        }
+                    }}
+                />
+                <button
+                    data-earth-api-key-apply="true"
+                    class="px-2.5 py-1 rounded-lg border bg-indigo-600/90 border-indigo-400/70 text-white text-[11px] font-medium cursor-pointer select-none whitespace-nowrap"
+                    onclick={move |ev: strata_dom::Event| {
+                        ev.stop_propagation();
+                        apply_provider_with_saved_key(
+                            &earth_apply,
+                            cur_preset,
+                            &keys_apply.borrow(),
+                        );
+                        rev_apply.set(rev_apply.untracked_get().wrapping_add(1));
+                    }}
+                >
+                    <span>"Apply"</span>
+                </button>
+                <button
+                    data-earth-api-key-clear="true"
+                    class="px-2 py-1 rounded-lg border bg-neutral-900/80 border-neutral-700/70 text-neutral-300 hover:bg-neutral-800/90 hover:text-white text-[11px] font-medium cursor-pointer select-none whitespace-nowrap"
+                    onclick={move |ev: strata_dom::Event| {
+                        ev.stop_propagation();
+                        keys_clear.borrow_mut().remove(&cur_preset);
+                        apply_provider_with_saved_key(
+                            &earth_clear,
+                            cur_preset,
+                            &keys_clear.borrow(),
+                        );
+                        clear_sig.set(clear_sig.untracked_get().wrapping_add(1));
+                        rev_clear.set(rev_clear.untracked_get().wrapping_add(1));
+                    }}
+                >
+                    <span>"Clear"</span>
+                </button>
+            </div>
+        </div>
     }
 }
 
@@ -1234,7 +1561,11 @@ fn main() -> Result<(), String> {
 
     let sun_demo_mode = Rc::new(RefCell::new(initial_sun_mode));
     let sun_cycle_sim_s = Rc::new(RefCell::new(1_735_689_600.0f64));
-    let active_preset = Rc::new(RefCell::new(TileProviderPreset::ArcGisWorldImagery));
+    let active_preset = Signal::new(TileProviderPreset::ArcGisWorldImagery);
+    let provider_menu_open = Signal::new(false);
+    let provider_api_keys = Rc::new(RefCell::new(seed_provider_api_keys_from_env()));
+    let api_key_rev = Signal::new(0u64);
+    let api_key_clear_epoch = Signal::new(0u64);
     let temp_preset = Rc::new(RefCell::new(initial_temp_preset));
     let wind_preset = Rc::new(RefCell::new(initial_wind_preset));
     let ocean_preset = Rc::new(RefCell::new(initial_ocean_preset));
@@ -1260,7 +1591,11 @@ fn main() -> Result<(), String> {
     let earth_for_view = earth.clone();
     let mode_for_view = Rc::clone(&sun_demo_mode);
     let sim_for_view = Rc::clone(&sun_cycle_sim_s);
-    let preset_for_view = Rc::clone(&active_preset);
+    let preset_for_view = active_preset.clone();
+    let provider_menu_open_for_view = provider_menu_open.clone();
+    let provider_api_keys_for_view = Rc::clone(&provider_api_keys);
+    let api_key_rev_for_view = api_key_rev.clone();
+    let api_key_clear_epoch_for_view = api_key_clear_epoch.clone();
     let temp_for_view = Rc::clone(&temp_preset);
     let wind_for_view = Rc::clone(&wind_preset);
     let ocean_for_view = Rc::clone(&ocean_preset);
@@ -1284,6 +1619,7 @@ fn main() -> Result<(), String> {
             w,
             precip,
             idle_hi_res_on,
+            tile_crossfade_on,
             cur_quality,
             ocean_cfg_live,
         ) = earth_for_view.with_state(|st| {
@@ -1299,6 +1635,7 @@ fn main() -> Result<(), String> {
                 inp.weather.clone(),
                 inp.precipitation.clone(),
                 inp.idle_high_res.enabled,
+                inp.tile_crossfade_enabled,
                 st.viewport.quality_preset(),
                 inp.ocean_waves.clone(),
             )
@@ -1307,7 +1644,8 @@ fn main() -> Result<(), String> {
         let cur_placed_count = placed_count.get();
         let cur_ray_status = last_ray_status.get();
         let cur_sun_mode = *mode_for_view.borrow();
-        let cur_preset = *preset_for_view.borrow();
+        let cur_preset = preset_for_view.get();
+        let cur_provider_menu_open = provider_menu_open_for_view.get();
         let cur_temp_preset = *temp_for_view.borrow();
         let cur_wind_preset = *wind_for_view.borrow();
         let cur_ocean_preset = if !ocean_cfg_live.enabled {
@@ -1684,18 +2022,14 @@ fn main() -> Result<(), String> {
             },
         );
 
-        let e16 = earth_for_view.clone();
-        let p16 = Rc::clone(&preset_for_view);
+        let menu_open_btn = provider_menu_open_for_view.clone();
+        let chevron = if cur_provider_menu_open { "▴" } else { "▾" };
         let btn_provider = control_btn(
-            format!("Map: {}", cur_preset.display_name()),
-            cur_preset != TileProviderPreset::ArcGisWorldImagery,
-            move |_| {
-                let next = p16.borrow().next_public();
-                *p16.borrow_mut() = next;
-                e16.with_state_mut(|st| {
-                    st.viewport.set_tile_preset(next);
-                    st.notify_ui_changed();
-                });
+            format!("Map: {} {chevron}", cur_preset.display_name()),
+            cur_provider_menu_open || cur_preset != TileProviderPreset::ArcGisWorldImagery,
+            move |ev| {
+                ev.stop_propagation();
+                menu_open_btn.set(!menu_open_btn.untracked_get());
             },
         );
 
@@ -1737,19 +2071,21 @@ fn main() -> Result<(), String> {
                 *sm_btn.borrow_mut() = next;
                 match next {
                     ShipsHudMode::High => {
-                        let _ = e_ships
-                            .plugins()
-                            .with_plugin_mut::<ShipsPlugin, _>(ShipsPlugin::ID, |p| {
+                        let _ = e_ships.plugins().with_plugin_mut::<ShipsPlugin, _>(
+                            ShipsPlugin::ID,
+                            |p| {
                                 p.set_quality(ShipModelQuality::High);
-                            });
+                            },
+                        );
                         e_ships.set_plugin_enabled(ShipsPlugin::ID, true);
                     }
                     ShipsHudMode::Low => {
-                        let _ = e_ships
-                            .plugins()
-                            .with_plugin_mut::<ShipsPlugin, _>(ShipsPlugin::ID, |p| {
+                        let _ = e_ships.plugins().with_plugin_mut::<ShipsPlugin, _>(
+                            ShipsPlugin::ID,
+                            |p| {
                                 p.set_quality(ShipModelQuality::Low);
-                            });
+                            },
+                        );
                         e_ships.set_plugin_enabled(ShipsPlugin::ID, true);
                     }
                     ShipsHudMode::Off => {
@@ -1771,6 +2107,21 @@ fn main() -> Result<(), String> {
             move |_| {
                 let cur = e_idle.idle_high_res_config().enabled;
                 e_idle.set_idle_high_res_enabled(!cur);
+            },
+        );
+
+        let e_xf = earth_for_view.clone();
+        let btn_crossfade = control_btn(
+            if tile_crossfade_on {
+                "Crossfade: On"
+            } else {
+                "Crossfade: Off"
+            }
+            .to_string(),
+            tile_crossfade_on,
+            move |_| {
+                let cur = e_xf.tile_crossfade_enabled();
+                e_xf.set_tile_crossfade_enabled(!cur);
             },
         );
 
@@ -1823,8 +2174,36 @@ fn main() -> Result<(), String> {
             None => View::new(strata_dom::NodeBlueprint::fragment(Vec::new())),
         };
 
+        let api_key_bar = render_api_key_bar(
+            cur_preset,
+            &earth_for_view,
+            &preset_for_view,
+            &provider_api_keys_for_view,
+            &api_key_rev_for_view,
+            &api_key_clear_epoch_for_view,
+        );
+        let provider_dropdown = if cur_provider_menu_open {
+            render_provider_dropdown_menu(
+                cur_preset,
+                &earth_for_view,
+                &preset_for_view,
+                &provider_menu_open_for_view,
+                &provider_api_keys_for_view,
+            )
+        } else {
+            View::new(strata_dom::NodeBlueprint::fragment(Vec::new()))
+        };
+        let dismiss_menu_on_globe = provider_menu_open_for_view.clone();
+
         rsx! {
-            <div class="relative w-full h-full bg-black overflow-hidden">
+            <div
+                class="relative w-full h-full bg-black overflow-hidden"
+                onmousedown={move |_| {
+                    if dismiss_menu_on_globe.untracked_get() {
+                        dismiss_menu_on_globe.set(false);
+                    }
+                }}
+            >
                 {earth_for_view.view()}
                 <div
                     data-earth-fps="true"
@@ -1835,38 +2214,44 @@ fn main() -> Result<(), String> {
                 {atmo_badge}
                 {fetch_debug_panel}
                 {status_badge}
-                <div
-                    data-earth-controls="true"
-                    class="absolute top-3 right-3 z-20 flex flex-wrap justify-end gap-1.5 max-w-[520px] p-2 rounded-xl bg-neutral-950/85 border border-neutral-800/85"
-                >
-                    {btn_quality}
-                    {btn_mode}
-                    {btn_provider}
-                    {btn_view}
-                    {btn_fly}
-                    {btn_locate}
-                    {btn_place}
-                    {btn_clear}
-                    {btn_sky_25d}
-                    {btn_shadows}
-                    {btn_sun_mode}
-                    {btn_ocean}
-                    {btn_ships}
-                    {btn_precip}
-                    {btn_temp}
-                    {btn_wind}
-                    {btn_sun_lit}
-                    {btn_city}
-                    {btn_stars}
-                    {btn_survey}
-                    {btn_sky_res}
-                    {btn_sats}
-                    {btn_elev}
-                    {btn_idle_hires}
-                    {btn_labels}
-                    {btn_gcloud}
-                    {btn_cloud_res}
-                    {btn_fetch_debug}
+                <div class="absolute top-3 right-3 z-20 flex flex-col items-end gap-1.5 max-w-[540px]">
+                    <div
+                        data-earth-controls="true"
+                        class="w-full flex flex-wrap justify-end gap-1.5 p-2 rounded-xl bg-neutral-950/85 border border-neutral-800/85"
+                        onmousedown={|ev: strata_dom::Event| ev.stop_propagation()}
+                    >
+                        {btn_quality}
+                        {btn_mode}
+                        {btn_provider}
+                        {btn_view}
+                        {btn_fly}
+                        {btn_locate}
+                        {btn_place}
+                        {btn_clear}
+                        {btn_sky_25d}
+                        {btn_shadows}
+                        {btn_sun_mode}
+                        {btn_ocean}
+                        {btn_ships}
+                        {btn_precip}
+                        {btn_temp}
+                        {btn_wind}
+                        {btn_sun_lit}
+                        {btn_city}
+                        {btn_stars}
+                        {btn_survey}
+                        {btn_sky_res}
+                        {btn_sats}
+                        {btn_elev}
+                        {btn_idle_hires}
+                        {btn_crossfade}
+                        {btn_labels}
+                        {btn_gcloud}
+                        {btn_cloud_res}
+                        {btn_fetch_debug}
+                        {api_key_bar}
+                    </div>
+                    {provider_dropdown}
                 </div>
             </div>
         }
@@ -1882,6 +2267,7 @@ fn main() -> Result<(), String> {
 
     let earth_for_events = earth.clone();
     let fetch_debug_on_for_events = fetch_debug_on.clone();
+    let provider_menu_open_for_events = provider_menu_open;
     let earth_for_frame = earth;
     let held_for_frame = Rc::clone(&held_zoom);
     let mode_for_frame = sun_demo_mode;
@@ -1911,6 +2297,16 @@ fn main() -> Result<(), String> {
             {
                 fetch_debug_on_for_events.set(!fetch_debug_on_for_events.untracked_get());
                 return true;
+            }
+            if let strata::platform::PlatformEvent::KeyDown {
+                key: KeyCode::Escape,
+                ..
+            } = event
+            {
+                if provider_menu_open_for_events.untracked_get() {
+                    provider_menu_open_for_events.set(false);
+                    return true;
+                }
             }
             if rt.active_focus.is_none() {
                 earth_for_events.dispatch_platform_event(event);
@@ -1958,8 +2354,8 @@ fn main() -> Result<(), String> {
                 });
             }
             let outcome = earth_for_frame.step_frame(dt);
-            let (now_flying, now_local_25d, precip_cfg, ocean_cfg, eye_alt_m) =
-                earth_for_frame.with_state(|st| {
+            let (now_flying, now_local_25d, precip_cfg, ocean_cfg, eye_alt_m) = earth_for_frame
+                .with_state(|st| {
                     let inp = st.viewport.input();
                     (
                         st.orbit.is_flying(),
@@ -2003,10 +2399,8 @@ fn main() -> Result<(), String> {
             {
                 fetch_debug_refresh_start = std::time::Instant::now();
                 let next_snap = earth_for_frame.fetch_debug_snapshot(8, 8);
-                let next_cam = capture_camera_debug(
-                    &earth_for_frame,
-                    next_snap.terrain.visible_max_z,
-                );
+                let next_cam =
+                    capture_camera_debug(&earth_for_frame, next_snap.terrain.visible_max_z);
                 let mut cur_snap = fetch_debug_snap_for_frame.borrow_mut();
                 let mut cur_cam = camera_debug_snap_for_frame.borrow_mut();
                 let f_changed = fetch_debug_changed(&cur_snap, &next_snap);
@@ -2107,7 +2501,10 @@ mod tests {
 
         let before_tilt = orbit.tilt_deg;
         let first_step = orbit.step_damping(1.0 / 60.0, false, |_, _| 0.0);
-        assert!(first_step, "orbit/tilt must damp smoothly rather than snapping");
+        assert!(
+            first_step,
+            "orbit/tilt must damp smoothly rather than snapping"
+        );
         assert!(orbit.tilt_deg >= before_tilt - 1.0);
 
         let (cam, up_opt) = orbit.to_camera_and_up(false, 0.0);
@@ -2245,7 +2642,13 @@ mod tests {
         let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["sailboat", "yacht", "yacht_i", "cargo_ship", "container_ship"]
+            vec![
+                "sailboat",
+                "yacht",
+                "yacht_i",
+                "cargo_ship",
+                "container_ship"
+            ]
         );
         assert!(models.iter().all(|m| m.has_distinct_low_res()));
 
@@ -2274,5 +2677,126 @@ mod tests {
 
         assert!(earth.set_plugin_enabled(ShipsPlugin::ID, false));
         assert_eq!(earth.is_plugin_enabled(ShipsPlugin::ID), Some(false));
+    }
+
+    #[test]
+    fn provider_dropdown_and_ram_api_key_switching_preserves_multiple_keys() {
+        use super::{
+            apply_provider_with_saved_key, render_api_key_bar, render_provider_dropdown_menu,
+        };
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use strata::prelude::Signal;
+        use strata_earth::TileProviderPreset;
+
+        let input = EarthInput::globe();
+        let earth = EarthView::new(&input, Box::new(EarthDefaultTileSource::offline_basemap()));
+        let active_preset = Signal::new(TileProviderPreset::ArcGisWorldImagery);
+        let menu_open = Signal::new(true);
+        let api_key_rev = Signal::new(0u64);
+        let clear_epoch = Signal::new(0u64);
+        let keys: Rc<RefCell<HashMap<TileProviderPreset, String>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+
+        // Keyless provider hides the API key bar completely.
+        let keyless_bar = render_api_key_bar(
+            TileProviderPreset::ArcGisWorldImagery,
+            &earth,
+            &active_preset,
+            &keys,
+            &api_key_rev,
+            &clear_epoch,
+        );
+        assert!(
+            !format!("{:?}", keyless_bar.root).contains("data-earth-api-key-bar"),
+            "keyless provider must hide API key bar"
+        );
+
+        // Save distinct API keys in RAM for two different providers.
+        keys.borrow_mut().insert(
+            TileProviderPreset::MapboxSatellite,
+            "pk.mapbox_test_1".to_string(),
+        );
+        keys.borrow_mut().insert(
+            TileProviderPreset::MapTilerSatellite,
+            "mt_key_test_2".to_string(),
+        );
+
+        // Switching to Mapbox Satellite shows its own key and applies it to EarthView.
+        active_preset.set(TileProviderPreset::MapboxSatellite);
+        apply_provider_with_saved_key(&earth, TileProviderPreset::MapboxSatellite, &keys.borrow());
+        assert_eq!(
+            earth.tile_provider().api_key.as_deref(),
+            Some("pk.mapbox_test_1")
+        );
+        let mb_bar = render_api_key_bar(
+            TileProviderPreset::MapboxSatellite,
+            &earth,
+            &active_preset,
+            &keys,
+            &api_key_rev,
+            &clear_epoch,
+        );
+        let mb_dbg = format!("{:?}", mb_bar.root);
+        assert!(mb_dbg.contains("data-earth-api-key-bar"));
+        assert!(mb_dbg.contains("pk.mapbox_test_1"));
+        assert!(!mb_dbg.contains("mt_key_test_2"));
+
+        // Switching to MapTiler Satellite shows MapTiler's key without losing Mapbox's key.
+        active_preset.set(TileProviderPreset::MapTilerSatellite);
+        apply_provider_with_saved_key(
+            &earth,
+            TileProviderPreset::MapTilerSatellite,
+            &keys.borrow(),
+        );
+        assert_eq!(
+            earth.tile_provider().api_key.as_deref(),
+            Some("mt_key_test_2")
+        );
+        let mt_bar = render_api_key_bar(
+            TileProviderPreset::MapTilerSatellite,
+            &earth,
+            &active_preset,
+            &keys,
+            &api_key_rev,
+            &clear_epoch,
+        );
+        let mt_dbg = format!("{:?}", mt_bar.root);
+        assert!(mt_dbg.contains("mt_key_test_2"));
+        assert!(!mt_dbg.contains("pk.mapbox_test_1"));
+
+        // Switching to a keyless provider hides the bar while keeping both keys in RAM.
+        active_preset.set(TileProviderPreset::EoxSentinel2Cloudless);
+        apply_provider_with_saved_key(
+            &earth,
+            TileProviderPreset::EoxSentinel2Cloudless,
+            &keys.borrow(),
+        );
+        assert_eq!(earth.tile_provider().api_key, None);
+        let s2_bar = render_api_key_bar(
+            TileProviderPreset::EoxSentinel2Cloudless,
+            &earth,
+            &active_preset,
+            &keys,
+            &api_key_rev,
+            &clear_epoch,
+        );
+        assert!(!format!("{:?}", s2_bar.root).contains("data-earth-api-key-bar"));
+
+        // Dropdown renders all presets and marks both saved RAM keys as KEY OK.
+        let dropdown = render_provider_dropdown_menu(
+            TileProviderPreset::EoxSentinel2Cloudless,
+            &earth,
+            &active_preset,
+            &menu_open,
+            &keys,
+        );
+        let dd_dbg = format!("{:?}", dropdown.root);
+        assert!(dd_dbg.contains("data-earth-provider-menu"));
+        assert!(dd_dbg.contains("Sentinel-2"));
+        assert!(dd_dbg.contains("Mapbox Sat"));
+        assert!(dd_dbg.contains("MapTiler Sat"));
+        assert!(dd_dbg.contains("KEY OK"));
     }
 }

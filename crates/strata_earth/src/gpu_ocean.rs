@@ -95,7 +95,10 @@ pub(crate) fn compute_ocean_anchor_frame(
     // (`R_N`, `R_M`) in 3D and `project_morphed_point_and_frame` scaling in 2.5D so
     // `uv_origin + (en * inv_scale) / L` has zero drift under pan, zoom, and 360° orbit!
     let merc_x = wgs84::A * snapped_lon.to_radians();
-    let merc_y = wgs84::A * (std::f64::consts::FRAC_PI_4 + snapped_lat_rad * 0.5).tan().ln();
+    let merc_y = wgs84::A
+        * (std::f64::consts::FRAC_PI_4 + snapped_lat_rad * 0.5)
+            .tan()
+            .ln();
     let r_east_m_per_rad = (1.0 - flat_t) * (r_n * cos_snapped) + flat_t * (wgs84::A * eff_cos_25d);
     let r_north_m_per_rad = (1.0 - flat_t) * r_m + flat_t * wgs84::A;
     let inv_east_scale = (wgs84::A / r_east_m_per_rad.max(1.0)) as f32;
@@ -141,10 +144,12 @@ impl OceanFftTier {
                 size: 128,
                 cascades: 2,
             },
-            EarthQualityPreset::Medium | EarthQualityPreset::High | EarthQualityPreset::Custom => Self {
-                size: 128,
-                cascades: 3,
-            },
+            EarthQualityPreset::Medium | EarthQualityPreset::High | EarthQualityPreset::Custom => {
+                Self {
+                    size: 128,
+                    cascades: 3,
+                }
+            }
             EarthQualityPreset::Ultra => Self {
                 size: 256,
                 cascades: 3,
@@ -945,7 +950,6 @@ struct VsOut {
     @location(1) local_en_m: vec2<f32>,
     @location(2) merc_en_m: vec2<f32>,
     @location(3) surface_up: vec3<f32>,
-    @location(4) wave_height_m: f32,
 };
 
 fn hash21(p: vec2<f32>) -> f32 {
@@ -989,6 +993,15 @@ fn vs_main(in: VsIn) -> VsOut {
     let dist_from_origin = sqrt(r2);
     let dist_atten = 1.0 - smoothstep(1400.0, 14000.0, dist_from_origin);
 
+    // Local clipmap vertex spacing (rings span [-16*step .. +16*step], base ring step = 4.0 * scale).
+    // Attenuate each FFT cascade when vertex spacing exceeds its Nyquist wavelength so sparse
+    // clipmap vertices never alias high-frequency ripples during small camera translations.
+    let cheb_en = max(abs(en.x), abs(en.y));
+    let vertex_step_m = max(4.0 * scale, cheb_en / 16.0);
+    let nyq0 = 1.0 - smoothstep(u.cascade_wind.x * 0.22, u.cascade_wind.x * 0.60, vertex_step_m);
+    let nyq1 = 1.0 - smoothstep(u.cascade_wind.y * 0.14, u.cascade_wind.y * 0.38, vertex_step_m);
+    let nyq2 = 1.0 - smoothstep(u.cascade_wind.z * 0.12, u.cascade_wind.z * 0.34, vertex_step_m);
+
     var shore_atten = 1.0;
     if u.sdf_bounds.w > 0.5 && u.sdf_bounds.z > 1.0 {
         let sdf_uv = (en - u.sdf_bounds.xy) / (2.0 * u.sdf_bounds.z) + vec2<f32>(0.5, 0.5);
@@ -1012,15 +1025,17 @@ fn vs_main(in: VsIn) -> VsOut {
 
     var disp = vec3<f32>(0.0);
     let n_casc = u.time_casc_curv.y;
-    let d0 = textureSampleLevel(disp_tex, fft_sampler, uv0, 0, 0.0);
-    disp += d0.xyz;
-    if n_casc > 1.5 {
-        let d1 = textureSampleLevel(disp_tex, fft_sampler, uv1, 1, 0.0);
-        disp += d1.xyz * (1.0 - smoothstep(450.0, 2600.0, dist_from_origin));
+    if nyq0 > 0.001 {
+        let d0 = textureSampleLevel(disp_tex, fft_sampler, uv0, 0, 0.0);
+        disp += d0.xyz * nyq0;
     }
-    if n_casc > 2.5 {
+    if n_casc > 1.5 && nyq1 > 0.001 {
+        let d1 = textureSampleLevel(disp_tex, fft_sampler, uv1, 1, 0.0);
+        disp += d1.xyz * (1.0 - smoothstep(450.0, 2600.0, dist_from_origin)) * nyq1;
+    }
+    if n_casc > 2.5 && nyq2 > 0.001 {
         let d2 = textureSampleLevel(disp_tex, fft_sampler, uv2, 2, 0.0);
-        disp += d2.xyz * (1.0 - smoothstep(90.0, 420.0, dist_from_origin));
+        disp += d2.xyz * (1.0 - smoothstep(90.0, 420.0, dist_from_origin)) * nyq2;
     }
     let env_atten = dist_atten * shore_atten * (1.0 - u.basis_up_map2d.w) * u.sky_top_fade.w;
     disp *= env_atten;
@@ -1049,7 +1064,6 @@ fn vs_main(in: VsIn) -> VsOut {
     out.local_en_m = en;
     out.merc_en_m = merc_en;
     out.surface_up = s_up;
-    out.wave_height_m = disp.z;
     return out;
 }
 
@@ -1122,6 +1136,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var slope = s0.xy;
     var slope_sq = s0.zw;
     var foam_jac = d0.w;
+    var px_wave_h = d0.z;
 
     if n_casc > 1.5 {
         let s1 = textureSample(slope_tex, fft_sampler, uv1, 1);
@@ -1130,6 +1145,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         slope += s1.xy * w1;
         slope_sq += s1.zw * w1;
         foam_jac = max(foam_jac, d1.w * w1 * 0.85);
+        px_wave_h += d1.z * w1;
     }
     if n_casc > 2.5 {
         let s2 = textureSample(slope_tex, fft_sampler, uv2, 2);
@@ -1138,6 +1154,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         slope += s2.xy * w2;
         slope_sq += s2.zw * w2;
         foam_jac = max(foam_jac, d2.w * w2 * 0.65);
+        px_wave_h += d2.z * w2;
     }
 
     if water_mask < 0.02 {
@@ -1147,6 +1164,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let detail_fade = 1.0 - smoothstep(6000.0, 42000.0, cam_dist_m);
     let shore_calm = mix(1.0, smoothstep(0.0, 26.0, dist_shore_m) * 0.8 + 0.2, sdf_weight);
     slope *= detail_fade * shore_calm;
+    px_wave_h *= detail_fade * shore_calm * (1.0 - u.basis_up_map2d.w) * u.sky_top_fade.w;
 
     let N = normalize(up - east * slope.x - north * slope.y);
     // LEAN/Toksvig variance: var = E[s^2] - E[s]^2 -> broadens GGX lobe automatically with distance.
@@ -1172,9 +1190,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let shallow_col = vec3<f32>(0.045, 0.28, 0.31);
     let water_body = mix(deep_col, shallow_col, clamp(absorb.g, 0.0, 1.0));
 
-    // Subsurface turquoise glow through thin sunlit wave crests.
+    // Subsurface turquoise glow through thin sunlit wave crests (world-locked per-pixel height).
     let back_dot = pow(clamp(dot(V, -L + N * 0.35), 0.0, 1.0), 3.0);
-    let crest_h = clamp((in.wave_height_m + 0.2) * 0.45, 0.0, 1.0);
+    let crest_h = clamp((px_wave_h + 0.2) * 0.45, 0.0, 1.0);
     let sss = vec3<f32>(0.05, 0.38, 0.36) * back_dot * (0.25 + 0.75 * crest_h) * sun_col;
 
     // Analytical sky reflection along reflected ray R.
@@ -1893,7 +1911,9 @@ impl OceanDeviceState {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         };
@@ -2130,7 +2150,12 @@ impl OceanDeviceState {
             return;
         }
 
-        self.ensure_pipelines(ctx.device, ctx.color_format, ctx.depth_format, ctx.sample_count);
+        self.ensure_pipelines(
+            ctx.device,
+            ctx.color_format,
+            ctx.depth_format,
+            ctx.sample_count,
+        );
         let tier = OceanFftTier::for_quality(input.quality);
         self.ensure_fft_resources(ctx.device, tier);
 
@@ -2178,13 +2203,29 @@ impl OceanDeviceState {
         push_u32(&mut pbytes, tier.log2_size());
         push_u32(&mut pbytes, tier.cascades);
         push_u32(&mut pbytes, 0);
-        push_vec4(&mut pbytes, [wind_speed, ws_sin, ws_cos, (input.sim_time_s % 86400.0) as f32]);
-        push_vec4(&mut pbytes, [ctx.dt_s.clamp(0.0, 0.1), 1.15, wave_strength, 0.45]);
+        push_vec4(
+            &mut pbytes,
+            [
+                wind_speed,
+                ws_sin,
+                ws_cos,
+                (input.sim_time_s % 86400.0) as f32,
+            ],
+        );
+        push_vec4(
+            &mut pbytes,
+            [ctx.dt_s.clamp(0.0, 0.1), 1.15, wave_strength, 0.45],
+        );
         push_vec4(&mut pbytes, [l0, l1, l2, 0.0]);
         push_vec4(&mut pbytes, [k_min0, k_max0, k_min1, k_max1]);
         push_vec4(
             &mut pbytes,
-            [k_min2, k_max2, if first_init { 1.0 } else { 0.0 }, self.wind_blend],
+            [
+                k_min2,
+                k_max2,
+                if first_init { 1.0 } else { 0.0 },
+                self.wind_blend,
+            ],
         );
 
         let res = self.fft_res.as_ref().unwrap();
@@ -2350,10 +2391,9 @@ impl OceanDeviceState {
                 [top.r(), top.g(), top.b()],
                 [bottom.r(), bottom.g(), bottom.b()],
             ),
-            strata_render::scene3d::Background3D::Solid(c) => (
-                [c.r(), c.g(), c.b()],
-                [c.r(), c.g(), c.b()],
-            ),
+            strata_render::scene3d::Background3D::Solid(c) => {
+                ([c.r(), c.g(), c.b()], [c.r(), c.g(), c.b()])
+            }
             strata_render::scene3d::Background3D::Transparent => {
                 ([0.14, 0.34, 0.62], [0.56, 0.72, 0.86])
             }
@@ -2608,10 +2648,12 @@ impl OceanDeviceState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use strata_render::gpu_ext::GpuSceneExtension;
-    use strata_render::scene3d::{RetainedCameraUniforms, RetainedScene3D, RetainedTerrainFrame, Scene3D};
-    use strata_render::Wgpu3DRenderer;
     use std::sync::Mutex;
+    use strata_render::gpu_ext::GpuSceneExtension;
+    use strata_render::scene3d::{
+        RetainedCameraUniforms, RetainedScene3D, RetainedTerrainFrame, Scene3D,
+    };
+    use strata_render::Wgpu3DRenderer;
 
     #[test]
     fn radial_cdlod_mesh_has_expected_budget_and_coverage() {
@@ -2691,8 +2733,7 @@ mod tests {
 
     #[test]
     fn headless_gpu_ocean_wgsl_compiles_and_renders_valid_frame() {
-        let Ok(mut renderer) = Wgpu3DRenderer::new_headless(wgpu::TextureFormat::Bgra8Unorm)
-        else {
+        let Ok(mut renderer) = Wgpu3DRenderer::new_headless(wgpu::TextureFormat::Bgra8Unorm) else {
             return;
         };
         let focus = Geodetic::new(37.75, -122.65, 0.0);
@@ -2741,27 +2782,28 @@ mod tests {
     #[test]
     fn ocean_wave_uvs_are_strictly_world_locked_under_pan_orbit_and_zoom() {
         let cascades = OCEAN_CASCADE_LENGTHS_M;
-        let eval_uvs = |anchor: OceanAnchorFrame, p_world: strata_render::camera64::DVec3| -> [[f32; 2]; 3] {
-            let rel = p_world.sub(anchor.origin_ecef);
-            let en_x = rel.dot(anchor.frame.east) as f32;
-            let en_y = rel.dot(anchor.frame.north) as f32;
-            let merc_x = en_x * anchor.inv_east_scale;
-            let merc_y = en_y * anchor.inv_north_scale;
-            [
+        let eval_uvs =
+            |anchor: OceanAnchorFrame, p_world: strata_render::camera64::DVec3| -> [[f32; 2]; 3] {
+                let rel = p_world.sub(anchor.origin_ecef);
+                let en_x = rel.dot(anchor.frame.east) as f32;
+                let en_y = rel.dot(anchor.frame.north) as f32;
+                let merc_x = en_x * anchor.inv_east_scale;
+                let merc_y = en_y * anchor.inv_north_scale;
                 [
-                    (anchor.uv0_origin[0] + merc_x / cascades[0]).rem_euclid(1.0),
-                    (anchor.uv0_origin[1] + merc_y / cascades[0]).rem_euclid(1.0),
-                ],
-                [
-                    (anchor.uv1_origin[0] + merc_x / cascades[1]).rem_euclid(1.0),
-                    (anchor.uv1_origin[1] + merc_y / cascades[1]).rem_euclid(1.0),
-                ],
-                [
-                    (anchor.uv2_origin[0] + merc_x / cascades[2]).rem_euclid(1.0),
-                    (anchor.uv2_origin[1] + merc_y / cascades[2]).rem_euclid(1.0),
-                ],
-            ]
-        };
+                    [
+                        (anchor.uv0_origin[0] + merc_x / cascades[0]).rem_euclid(1.0),
+                        (anchor.uv0_origin[1] + merc_y / cascades[0]).rem_euclid(1.0),
+                    ],
+                    [
+                        (anchor.uv1_origin[0] + merc_x / cascades[1]).rem_euclid(1.0),
+                        (anchor.uv1_origin[1] + merc_y / cascades[1]).rem_euclid(1.0),
+                    ],
+                    [
+                        (anchor.uv2_origin[0] + merc_x / cascades[2]).rem_euclid(1.0),
+                        (anchor.uv2_origin[1] + merc_y / cascades[2]).rem_euclid(1.0),
+                    ],
+                ]
+            };
         let wrap_diff = |a: f32, b: f32| -> f32 {
             let d = (a - b).rem_euclid(1.0);
             d.min(1.0 - d)
@@ -2770,18 +2812,28 @@ mod tests {
         for lat in [0.0f64, 45.0, 64.0] {
             for flat_t in [0.0f64, 1.0] {
                 let focus = Geodetic::new(lat, -22.5, 0.0);
-                let morph = stabilized_surface_morph(focus, flat_t, 0.0, TileProjection::WebMercator);
+                let morph =
+                    stabilized_surface_morph(focus, flat_t, 0.0, TileProjection::WebMercator);
                 // Fixed target point on the ocean surface near focus.
-                let (p_world, _) = project_morphed_point_and_frame(lat + 0.0012, -22.5 + 0.0018, 0.0, morph);
+                let (p_world, _) =
+                    project_morphed_point_and_frame(lat + 0.0012, -22.5 + 0.0018, 0.0, morph);
 
-                let (base_ecef, base_frame) = project_morphed_point_and_frame(lat, -22.5, 0.0, morph);
+                let (base_ecef, base_frame) =
+                    project_morphed_point_and_frame(lat, -22.5, 0.0, morph);
                 let base_eye = base_ecef.add(base_frame.up.scale(120.0));
-                let base_uvs = eval_uvs(compute_ocean_anchor_frame(base_eye, morph, cascades), p_world);
+                let base_uvs = eval_uvs(
+                    compute_ocean_anchor_frame(base_eye, morph, cascades),
+                    p_world,
+                );
 
                 // Orbit 360°, pan E/W/N/S, and zoom across mesh_scale boundaries (40 m -> 300 m -> 2400 m).
                 let test_eyes = [
-                    base_ecef.add(base_frame.east.scale(237.0)).add(base_frame.up.scale(120.0)),
-                    base_ecef.add(base_frame.north.scale(419.0)).add(base_frame.up.scale(120.0)),
+                    base_ecef
+                        .add(base_frame.east.scale(237.0))
+                        .add(base_frame.up.scale(120.0)),
+                    base_ecef
+                        .add(base_frame.north.scale(419.0))
+                        .add(base_frame.up.scale(120.0)),
                     base_ecef.add(base_frame.up.scale(40.0)),
                     base_ecef.add(base_frame.up.scale(320.0)),
                     base_ecef.add(base_frame.up.scale(2400.0)),
@@ -2841,5 +2893,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ocean_sss_uses_per_pixel_wave_height_and_nyquist_vertex_attenuation() {
+        assert!(
+            !OCEAN_SURFACE_WGSL.contains("wave_height_m"),
+            "SSS crest height must not rely on vertex-interpolated wave_height_m varying"
+        );
+        assert!(
+            OCEAN_SURFACE_WGSL.contains("var px_wave_h = d0.z;")
+                && OCEAN_SURFACE_WGSL.contains("px_wave_h += d1.z * w1;")
+                && OCEAN_SURFACE_WGSL.contains("px_wave_h += d2.z * w2;")
+                && OCEAN_SURFACE_WGSL.contains("let crest_h = clamp((px_wave_h + 0.2) * 0.45"),
+            "fs_main must compute SSS crest_h from world-locked per-pixel d0/d1/d2 displacement"
+        );
+        assert!(
+            OCEAN_SURFACE_WGSL.contains("let vertex_step_m = max(4.0 * scale, cheb_en / 16.0);")
+                && OCEAN_SURFACE_WGSL.contains("let nyq1 = 1.0 - smoothstep")
+                && OCEAN_SURFACE_WGSL.contains("let nyq2 = 1.0 - smoothstep"),
+            "vs_main must Nyquist-attenuate FFT cascades against local clipmap vertex spacing"
+        );
     }
 }

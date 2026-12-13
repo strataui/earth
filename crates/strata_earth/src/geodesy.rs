@@ -161,12 +161,7 @@ impl LocalFrame {
 /// Uses WGS84 normal-section curvature radii `(M, N)` and exact unit-normal rotation so
 /// local offsets stay sub-millimetre accurate while remaining pole- and antimeridian-safe
 /// with zero curvature height drift.
-pub fn offset_geodetic_enu_m(
-    origin: Geodetic,
-    east_m: f64,
-    north_m: f64,
-    up_m: f64,
-) -> Geodetic {
+pub fn offset_geodetic_enu_m(origin: Geodetic, east_m: f64, north_m: f64, up_m: f64) -> Geodetic {
     let base_lat = clamp_latitude(origin.lat_deg);
     let base_lon = wrap_longitude(origin.lon_deg);
     let target_h = origin.height_m + up_m;
@@ -1029,25 +1024,24 @@ pub fn stabilized_surface_morph(
     map_2d_morph: f64,
     projection: TileProjection,
 ) -> SurfaceMorphParams {
-    let anchor = if is_canonical_2d_morph(map_2d_morph)
-        && flat_blend >= CANONICAL_2D_MORPH_THRESHOLD
-    {
-        Geodetic::new(0.0, 0.0, 0.0)
-    } else if flat_blend >= 0.99 && map_2d_morph <= 1e-4 {
-        Geodetic::new(
-            (focus.lat_deg * 50.0).round() / 50.0,
-            (focus.lon_deg * 50.0).round() / 50.0,
-            0.0,
-        )
-    } else if flat_blend > 1e-6 {
-        Geodetic::new(
-            (focus.lat_deg * 200.0).round() / 200.0,
-            (focus.lon_deg * 200.0).round() / 200.0,
-            0.0,
-        )
-    } else {
-        focus
-    };
+    let anchor =
+        if is_canonical_2d_morph(map_2d_morph) && flat_blend >= CANONICAL_2D_MORPH_THRESHOLD {
+            Geodetic::new(0.0, 0.0, 0.0)
+        } else if flat_blend >= 0.99 && map_2d_morph <= 1e-4 {
+            Geodetic::new(
+                (focus.lat_deg * 50.0).round() / 50.0,
+                (focus.lon_deg * 50.0).round() / 50.0,
+                0.0,
+            )
+        } else if flat_blend > 1e-6 {
+            Geodetic::new(
+                (focus.lat_deg * 200.0).round() / 200.0,
+                (focus.lon_deg * 200.0).round() / 200.0,
+                0.0,
+            )
+        } else {
+            focus
+        };
     SurfaceMorphParams {
         focus: anchor,
         flat_blend,
@@ -1839,17 +1833,17 @@ where
 {
     let idle_active = idle_lod.is_active();
     let cap = max_leaves
-        .saturating_add(if idle_active { idle_lod.extra_leaves } else { 0 })
+        .saturating_add(if idle_active {
+            idle_lod.extra_leaves
+        } else {
+            0
+        })
         .max(4);
     let placement = camera.placement_with_up(up_override);
     let eye = placement.eye;
     let cam_forward = placement.aim.sub(eye).normalize();
-    let frustum = Frustum6::from_camera_with_up(
-        camera,
-        up_override,
-        viewport_width_px,
-        viewport_height_px,
-    );
+    let frustum =
+        Frustum6::from_camera_with_up(camera, up_override, viewport_width_px, viewport_height_px);
     let mut heap = std::collections::BinaryHeap::<LodCandidate>::with_capacity(cap * 2);
     let mut leaves = Vec::with_capacity(cap);
 
@@ -1908,7 +1902,8 @@ where
                 if horizon_cull && !keep_polar && is_tile_horizon_culled(center, radius, eye) {
                     continue;
                 }
-                if horizon_cull && !keep_polar && !frustum.intersects_sphere(center, radius * 1.15) {
+                if horizon_cull && !keep_polar && !frustum.intersects_sphere(center, radius * 1.15)
+                {
                     continue;
                 }
                 let surface_r = (radius - 5_000.0).max(0.0);
@@ -1922,8 +1917,7 @@ where
                 } else {
                     1.0
                 };
-                let ground_span_m =
-                    ((2.0 * std::f64::consts::PI * wgs84::A) / per_axis) * lat_cos;
+                let ground_span_m = ((2.0 * std::f64::consts::PI * wgs84::A) / per_axis) * lat_cos;
                 let mut child_sse = compute_tile_sse(
                     ground_span_m,
                     lod_grid,
@@ -1978,7 +1972,8 @@ where
                 if idle_active {
                     let gaze_focus = gaze_cos.powf(4.0);
                     // Prioritize tiles directly near the camera gaze center before peripheral edges.
-                    let boost_blend = (1.0 - center_bias) + center_bias * (0.28 + 0.72 * gaze_focus);
+                    let boost_blend =
+                        (1.0 - center_bias) + center_bias * (0.28 + 0.72 * gaze_focus);
                     let eff_boost = 1.0 + (max_idle_boost - 1.0) * boost_blend;
                     child_sse *= eff_boost;
                 }
@@ -2601,8 +2596,9 @@ pub fn build_tile_local_rtc_mesh_morphed(
                 }
                 let c0 = col.saturating_sub(1);
                 let c1 = (col + 1).min(n - 1);
-                let de_m = (((c1 - c0) as f64 / (n - 1) as f64) * lon_span_rad * wgs84::A * cos_lat)
-                    .max(1.0);
+                let de_m =
+                    (((c1 - c0) as f64 / (n - 1) as f64) * lon_span_rad * wgs84::A * cos_lat)
+                        .max(1.0);
                 let dh_e = heights[row * n + c1] - heights[row * n + c0];
                 let dh_n = heights[r1 * n + col] - heights[r0 * n + col];
                 if dh_e.abs() < 1e-4 && dh_n.abs() < 1e-4 {
@@ -2697,9 +2693,14 @@ mod metric_tests {
         assert_eq!(clamp_bathymetry_m(1234.5), 1234.5);
         assert_eq!(clamp_bathymetry_m(f64::NAN), 0.0);
         assert_eq!(clamp_bathymetry_m(f64::NEG_INFINITY), 0.0);
-        for depth in [-0.1, -1.0, -5.0, -25.0, -60.0, -200.0, -1_088.2, -3_800.0, -11_000.0] {
+        for depth in [
+            -0.1, -1.0, -5.0, -25.0, -60.0, -200.0, -1_088.2, -3_800.0, -11_000.0,
+        ] {
             let h = clamp_bathymetry_m(depth);
-            assert_eq!(h, 0.0, "ocean bathymetry {depth} m must clamp cleanly to sea level");
+            assert_eq!(
+                h, 0.0,
+                "ocean bathymetry {depth} m must clamp cleanly to sea level"
+            );
         }
         // Adjacent -1088 m ocean bathymetry texel must NOT drag positive beach heights below sea level.
         let coastal = crate::tiles::TileElevation {
@@ -2807,4 +2808,3 @@ mod metric_tests {
         assert_eq!(heading_deg_from_enu(0.0, 0.0), 0.0);
     }
 }
-

@@ -27,9 +27,7 @@ use crate::precipitation::PrecipitationPlugin;
 use crate::satellites::{build_3d_satellites_meshes, SatelliteElement};
 use crate::scene::{EarthInput, EarthLowLevelState};
 use crate::weather_api::WeatherSnapshot;
-use crate::worker::{
-    sample_tile_uv_at_grid, tile_grid_x, tile_grid_y, GroundElevSnapshot,
-};
+use crate::worker::{sample_tile_uv_at_grid, tile_grid_x, tile_grid_y, GroundElevSnapshot};
 
 /// Bitmask declaring which pipeline stages an [`EarthPlugin`] participates in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -775,7 +773,10 @@ pub trait EarthPlugin: Send + 'static {
     }
 
     /// Fast O(1) GPU-native ocean wave spectrum emission hook (zero CPU ocean polygon meshing).
-    fn on_ocean_surface(&mut self, _ctx: &mut EarthOceanContext<'_>) -> Option<RetainedOceanSurface> {
+    fn on_ocean_surface(
+        &mut self,
+        _ctx: &mut EarthOceanContext<'_>,
+    ) -> Option<RetainedOceanSurface> {
         None
     }
 
@@ -1573,7 +1574,10 @@ impl WeatherPlugin {
         if !self.enabled {
             return false;
         }
-        let flat_t = ctx.low_level.local_25d_blend.max(ctx.low_level.map_2d_morph);
+        let flat_t = ctx
+            .low_level
+            .local_25d_blend
+            .max(ctx.low_level.map_2d_morph);
         let w = &ctx.input.weather;
         w.global_cloud_map
             && ctx.input.layers.clouds
@@ -1704,7 +1708,10 @@ impl EarthPlugin for SatellitesPlugin {
     }
 
     fn wants_animation_tick(&self, ctx: &EarthPluginFrameContext<'_>) -> bool {
-        let flat_t = ctx.low_level.local_25d_blend.max(ctx.low_level.map_2d_morph);
+        let flat_t = ctx
+            .low_level
+            .local_25d_blend
+            .max(ctx.low_level.map_2d_morph);
         self.enabled && !ctx.is_dragging && ctx.input.space.satellites_visible && flat_t < 0.85
     }
 

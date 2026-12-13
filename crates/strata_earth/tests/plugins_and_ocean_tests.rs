@@ -2,9 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use strata_earth::{
     classify_non_land_water, CelestialPlugin, CityLightsPlugin, EarthCamera,
-    EarthDynamicOverlayContext, EarthInput, EarthPlugin, EarthPluginFrameContext,
-    EarthPluginHooks, EarthPluginRegistry, EarthTextureInjector, EarthTileBuildContext,
-    EarthViewport, EarthWorldBuildContext, Geodetic, LoadedTileImagerySnapshot, MemoryTileSource,
+    EarthDynamicOverlayContext, EarthInput, EarthPlugin, EarthPluginFrameContext, EarthPluginHooks,
+    EarthPluginRegistry, EarthTextureInjector, EarthTileBuildContext, EarthViewport,
+    EarthWorldBuildContext, Geodetic, LoadedTileImagerySnapshot, MemoryTileSource,
     OceanWavesConfig, OceanWavesPlugin, PrecipitationConfig, PrecipitationMode,
     PrecipitationPlugin, RetainedTerrainBuilder, SatellitesPlugin, TileKey, TileProjection,
     TileSource, WeatherPlugin,
@@ -75,7 +75,10 @@ fn ocean_waves_emit_animated_gerstner_meshes_over_sea_and_skip_inland() {
     let mut vp = EarthViewport::new(&sea_input, Box::new(MemoryTileSource::default()));
     vp.sync_now();
 
-    let frame0 = vp.retained_scene().snapshot_terrain().expect("retained frame");
+    let frame0 = vp
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("retained frame");
     let ocean0 = frame0
         .ocean
         .as_ref()
@@ -94,7 +97,10 @@ fn ocean_waves_emit_animated_gerstner_meshes_over_sea_and_skip_inland() {
 
     // Ticking animation advances GPU wave phase in O(1) without rebuilding dynamic meshes
     assert!(vp.step_dynamic_overlays(0.25, false));
-    let frame1 = vp.retained_scene().snapshot_terrain().expect("updated frame");
+    let frame1 = vp
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("updated frame");
     let ocean1 = frame1
         .ocean
         .as_ref()
@@ -308,7 +314,9 @@ fn custom_plugin_mid_work_injection_hooks_every_world_pipeline_stage() {
                 0xABCD_0001,
                 2,
                 2,
-                vec![255, 64, 32, 255, 255, 64, 32, 255, 255, 64, 32, 255, 255, 64, 32, 255],
+                vec![
+                    255, 64, 32, 255, 255, 64, 32, 255, 255, 64, 32, 255, 255, 64, 32, 255,
+                ],
             );
             if ctx.key.x % 2 == 0 {
                 instance.texture_id = Some(tid);
@@ -545,16 +553,23 @@ fn standard_plugins_preserve_space_and_terrain_parity() {
 }
 
 #[test]
-fn mode_2d_separates_lighting_sets_tiles_unlit_and_bypasses_ocean_while_3d_ocean_reaches_high_altitude() {
+fn mode_2d_separates_lighting_sets_tiles_unlit_and_bypasses_ocean_while_3d_ocean_reaches_high_altitude(
+) {
     let mut input = input_at(24.0, -156.0, 2_000.0);
     input.ocean_waves = OceanWavesConfig::enabled();
     let mut vp = EarthViewport::new(&input, Box::new(MemoryTileSource::default()));
     vp.sync_now();
 
-    let frame_3d = vp.retained_scene().snapshot_terrain().expect("3d local frame");
+    let frame_3d = vp
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("3d local frame");
     assert!(frame_3d.camera.local_25d_blend > 0.9);
     assert_eq!(frame_3d.camera.map_2d_morph, 0.0);
-    assert!(frame_3d.ocean.is_some(), "3D local ocean must emit wave surface");
+    assert!(
+        frame_3d.ocean.is_some(),
+        "3D local ocean must emit wave surface"
+    );
     assert!(frame_3d.instances.iter().all(|i| !i.unlit));
 
     // Higher orbital/regional 3D altitude (~900km) still renders 3D ocean waves cleanly
@@ -562,7 +577,10 @@ fn mode_2d_separates_lighting_sets_tiles_unlit_and_bypasses_ocean_while_3d_ocean
     orb.ocean_waves = OceanWavesConfig::enabled();
     let vp_orb = EarthViewport::new(&orb, Box::new(MemoryTileSource::default()));
     vp_orb.sync_now();
-    let frame_orb = vp_orb.retained_scene().snapshot_terrain().expect("orbital ocean frame");
+    let frame_orb = vp_orb
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("orbital ocean frame");
     assert!(
         frame_orb.ocean.is_some(),
         "3D/2.5D ocean wave pass must remain visible up to high regional/orbital altitude (~900km)"
@@ -578,7 +596,10 @@ fn mode_2d_separates_lighting_sets_tiles_unlit_and_bypasses_ocean_while_3d_ocean
         frame_2d.camera.local_25d_blend, 0.0,
         "Mode2D must zero lighting local_25d_blend so aerial_haze never darkens 2D imagery"
     );
-    assert!(frame_2d.ocean.is_none(), "Mode2D must bypass OceanWavesPlugin");
+    assert!(
+        frame_2d.ocean.is_none(),
+        "Mode2D must bypass OceanWavesPlugin"
+    );
     assert!(!frame_2d.instances.is_empty());
     assert!(
         frame_2d.instances.iter().all(|i| i.unlit),
@@ -601,7 +622,10 @@ fn close_ground_below_50m_sharpened_lod_and_runtime_set_seamless_25d_toggle() {
     assert!(vp.seamless_25d());
     vp.sync_now();
 
-    let f_25d = vp.retained_scene().snapshot_terrain().expect("close ground 2.5d frame");
+    let f_25d = vp
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("close ground 2.5d frame");
     assert!(
         f_25d.camera.local_25d_blend > 0.95,
         "with seamless_25d enabled at 35m altitude, local_25d_blend must be active"
@@ -621,13 +645,19 @@ fn close_ground_below_50m_sharpened_lod_and_runtime_set_seamless_25d_toggle() {
     vp.set_seamless_25d(false);
     assert!(!vp.seamless_25d());
     vp.sync_now();
-    let f_no_25d = vp.retained_scene().snapshot_terrain().expect("3d without 25d");
+    let f_no_25d = vp
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("3d without 25d");
     assert_eq!(f_no_25d.camera.local_25d_blend, 0.0);
 
     vp.set_seamless_25d(true);
     assert!(vp.seamless_25d());
     vp.sync_now();
-    let f_re_enabled = vp.retained_scene().snapshot_terrain().expect("re-enabled 25d");
+    let f_re_enabled = vp
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("re-enabled 25d");
     assert!(f_re_enabled.camera.local_25d_blend > 0.95);
 }
 
@@ -638,7 +668,10 @@ fn ocean_pan_zoom_determinism_and_mountain_close_ground_near_plane_clamping() {
     input.ocean_waves = OceanWavesConfig::enabled().with_coastal_shoaling(true);
     let mut vp = EarthViewport::new(&input, Box::new(MemoryTileSource::default()));
     vp.sync_now();
-    let f0 = vp.retained_scene().snapshot_terrain().expect("close coastal ocean");
+    let f0 = vp
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("close coastal ocean");
     let oc0 = f0.ocean.as_ref().expect("ocean active at 130m");
     assert!(
         oc0.world_origin_merc_m[0].abs() > 1_000_000.0
@@ -656,7 +689,10 @@ fn ocean_pan_zoom_determinism_and_mountain_close_ground_near_plane_clamping() {
     let mut cam600 = input.camera;
     cam600.eye_offset_m = [0.0, 0.0, 600.0];
     vp.update_camera(&cam600, 1280.0, 720.0);
-    let f1 = vp.retained_scene().snapshot_terrain().expect("600m coastal ocean");
+    let f1 = vp
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("600m coastal ocean");
     let oc1 = f1.ocean.as_ref().expect("ocean at 600m");
     assert_eq!(oc1.sdf_half_span_m, 1_024.0);
 
@@ -664,9 +700,8 @@ fn ocean_pan_zoom_determinism_and_mountain_close_ground_near_plane_clamping() {
     let mut ctrl = strata_earth::EarthOrbitController::new();
     ctrl.jump_to(45.83, 6.86, 1_000.0, 0.0, 82.0);
     let (cam, up_opt) = ctrl.to_camera_and_up_clamped(false, |_, _| 2_500.0);
-    let placement = cam.placement_with_up(up_opt.map(|[x, y, z]| {
-        strata_render::camera64::DVec3::new(x, y, z)
-    }));
+    let placement =
+        cam.placement_with_up(up_opt.map(|[x, y, z]| strata_render::camera64::DVec3::new(x, y, z)));
     assert!(
         placement.near_m <= 3.0,
         "high-elevation tilted camera near ground must keep near_m tight (got {})",
@@ -749,7 +784,10 @@ fn gpu_ocean_never_overdraws_coastal_land_beyond_sdf_and_respects_ocean_off() {
     let mut land_preserved = 0usize;
     let mut total_sea_off = 0usize;
     let mut sea_shaded_by_ocean = 0usize;
-    for (off, on) in px_ocean_off.chunks_exact(4).zip(px_ocean_on.chunks_exact(4)) {
+    for (off, on) in px_ocean_off
+        .chunks_exact(4)
+        .zip(px_ocean_on.chunks_exact(4))
+    {
         if off[0] > off[2].saturating_add(15) {
             total_land_off += 1;
             let dr = off[0].abs_diff(on[0]);
@@ -793,7 +831,9 @@ fn gpu_ocean_never_overdraws_coastal_land_beyond_sdf_and_respects_ocean_off() {
     let residual_diff = px_ocean_off
         .chunks_exact(4)
         .zip(px_ocean_off_again.chunks_exact(4))
-        .filter(|(a, b)| a[0].abs_diff(b[0]) > 2 || a[1].abs_diff(b[1]) > 2 || a[2].abs_diff(b[2]) > 2)
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0]) > 2 || a[1].abs_diff(b[1]) > 2 || a[2].abs_diff(b[2]) > 2
+        })
         .count();
     assert_eq!(
         residual_diff, 0,
@@ -802,7 +842,8 @@ fn gpu_ocean_never_overdraws_coastal_land_beyond_sdf_and_respects_ocean_off() {
 }
 
 #[test]
-fn earth_gpu_extension_multi_device_ocean_splashes_impostors_survive_secondary_renderer_and_prune() {
+fn earth_gpu_extension_multi_device_ocean_splashes_impostors_survive_secondary_renderer_and_prune()
+{
     use std::sync::{Arc, Mutex, RwLock};
     use strata_earth::{
         bake_ship_impostor_atlas, geodetic_to_ecef, CliffSplashEmitter, CliffSplashFrameInput,
@@ -994,5 +1035,3 @@ fn earth_viewport_live_ocean_survives_secondary_screenshot_renderer() {
         .expect("window device ocean frame 2 after screenshot");
     assert_eq!(win_px_2.len(), 64 * 64 * 4);
 }
-
-

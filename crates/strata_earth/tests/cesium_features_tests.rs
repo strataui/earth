@@ -515,4 +515,3 @@ fn mode_2d_fast_horizontal_pan_has_zero_rotation_zero_mesh_rebuild_and_seamless_
         "2D horizontal drag speed must match flat equirectangular metric at all latitudes: eq={dlon_eq}, south={dlon_south}"
     );
 }
-

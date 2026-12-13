@@ -60,7 +60,11 @@ fn mountain_tile_source(lat_deg: f64, lon_deg: f64, dem_m: f32) -> MemoryTileSou
 }
 
 fn instance_geodetic_height_m(inst: &strata_render::scene3d::RetainedGeoInstance) -> f64 {
-    let ecef = DVec3::new(inst.anchor_ecef[0], inst.anchor_ecef[1], inst.anchor_ecef[2]);
+    let ecef = DVec3::new(
+        inst.anchor_ecef[0],
+        inst.anchor_ecef[1],
+        inst.anchor_ecef[2],
+    );
     ecef_to_geodetic(ecef).height_m
 }
 
@@ -347,10 +351,21 @@ fn raycast_respects_dem_relief_heightmap_toggle_planet_limb_2d_map_and_pickable_
 fn library_crate_contains_zero_hardcoded_zoom_keybinds() {
     // Architectural guard: K / L zoom keybinds must live 100% in example/application code,
     // never inside `strata_earth`'s controller, widget, or scene modules.
-    for rel in ["src/controller.rs", "src/widget.rs", "src/scene.rs", "src/worker.rs"] {
+    for rel in [
+        "src/controller.rs",
+        "src/widget.rs",
+        "src/scene.rs",
+        "src/worker.rs",
+    ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
         let src = std::fs::read_to_string(&path).expect("read source file");
-        for forbidden in ["KeyK", "KeyL", "KEY_ZOOM_LN_PER_SEC", "zoom_in_held", "zoom_out_held"] {
+        for forbidden in [
+            "KeyK",
+            "KeyL",
+            "KEY_ZOOM_LN_PER_SEC",
+            "zoom_in_held",
+            "zoom_out_held",
+        ] {
             assert!(
                 !src.contains(forbidden),
                 "{} must not contain hardcoded zoom keybind symbol `{forbidden}`",

@@ -178,7 +178,12 @@ pub fn normalize_local_quat(q: [f32; 4]) -> [f32; 4] {
         return [0.0, 0.0, 0.0, 1.0];
     }
     let inv = 1.0 / len_sq.sqrt();
-    [(x * inv) as f32, (y * inv) as f32, (z * inv) as f32, (w * inv) as f32]
+    [
+        (x * inv) as f32,
+        (y * inv) as f32,
+        (z * inv) as f32,
+        (w * inv) as f32,
+    ]
 }
 
 /// Converts a local-ENU quaternion `[x, y, z, w]` directly into right-handed orthonormal local
@@ -1135,7 +1140,11 @@ impl EarthWorld {
     }
 
     /// Spawns an instanced object referencing a pre-registered [`EarthMeshId`].
-    pub fn spawn_instanced(&mut self, mesh_id: EarthMeshId, position: GeoPosition) -> EarthObjectId {
+    pub fn spawn_instanced(
+        &mut self,
+        mesh_id: EarthMeshId,
+        position: GeoPosition,
+    ) -> EarthObjectId {
         self.spawn(EarthObject::instanced(position, mesh_id))
     }
 
@@ -1505,7 +1514,8 @@ impl EarthWorld {
                     return None;
                 }
                 let (pts, radius_m, last_sig) = stored.dynamic_polyline.as_mut()?;
-                let sig = polyline_state_hash(pts, *radius_m, elevation_enabled, morph, dem_sampler);
+                let sig =
+                    polyline_state_hash(pts, *radius_m, elevation_enabled, morph, dem_sampler);
                 if *last_sig == sig {
                     return None;
                 }
@@ -1685,9 +1695,21 @@ impl EarthWorld {
             let verts = &mesh.asset.vertices;
             let inds = &mesh.asset.indices;
 
-            let c0 = DVec3::new(tf.model_cols[0][0], tf.model_cols[0][1], tf.model_cols[0][2]);
-            let c1 = DVec3::new(tf.model_cols[1][0], tf.model_cols[1][1], tf.model_cols[1][2]);
-            let c2 = DVec3::new(tf.model_cols[2][0], tf.model_cols[2][1], tf.model_cols[2][2]);
+            let c0 = DVec3::new(
+                tf.model_cols[0][0],
+                tf.model_cols[0][1],
+                tf.model_cols[0][2],
+            );
+            let c1 = DVec3::new(
+                tf.model_cols[1][0],
+                tf.model_cols[1][1],
+                tf.model_cols[1][2],
+            );
+            let c2 = DVec3::new(
+                tf.model_cols[2][0],
+                tf.model_cols[2][1],
+                tf.model_cols[2][2],
+            );
             let adj0 = c1.cross(c2);
             let adj1 = c2.cross(c0);
             let adj2 = c0.cross(c1);
@@ -1895,7 +1917,9 @@ fn finalize_mesh_entry_with_extras(
     accent_mix: f32,
 ) -> CompiledMeshEntry {
     let vlen = vertices.len() as u32;
-    let valid_indices: Vec<u32> = if indices.chunks_exact(3).all(|t| t[0] < vlen && t[1] < vlen && t[2] < vlen)
+    let valid_indices: Vec<u32> = if indices
+        .chunks_exact(3)
+        .all(|t| t[0] < vlen && t[1] < vlen && t[2] < vlen)
         && indices.len() % 3 == 0
     {
         indices
@@ -2192,9 +2216,12 @@ fn build_mesh_entry(id: u64, revision: u64, geometry: &EarthGeometry) -> Compile
             }
             finalize_mesh_entry(id, revision, verts, inds, 0.0)
         }
-        EarthGeometry::BeaconPin { height_m, radius_m } => {
-            build_beacon_pin_mesh(id, revision, height_m.max(0.1) as f32, radius_m.max(0.05) as f32)
-        }
+        EarthGeometry::BeaconPin { height_m, radius_m } => build_beacon_pin_mesh(
+            id,
+            revision,
+            height_m.max(0.1) as f32,
+            radius_m.max(0.05) as f32,
+        ),
         EarthGeometry::Polyline { points, radius_m } => build_polyline_world_mesh(
             id,
             revision,
@@ -2262,8 +2289,16 @@ fn build_frustum_mesh(
         let (st, ct) = (u * std::f32::consts::TAU).sin_cos();
         let n_len = (1.0 + slope_z * slope_z).sqrt();
         let n = [ct / n_len, st / n_len, slope_z / n_len];
-        verts.push(RteTileVertex::new([ct * r_bot, st * r_bot, z0], n, [u, 0.0]));
-        verts.push(RteTileVertex::new([ct * r_top, st * r_top, z1], n, [u, 1.0]));
+        verts.push(RteTileVertex::new(
+            [ct * r_bot, st * r_bot, z0],
+            n,
+            [u, 0.0],
+        ));
+        verts.push(RteTileVertex::new(
+            [ct * r_top, st * r_top, z1],
+            n,
+            [u, 1.0],
+        ));
     }
     for ix in 0..seg {
         let b0 = side_base + ix * 2;
@@ -2275,7 +2310,11 @@ fn build_frustum_mesh(
 
     if r_top > 1e-5 {
         let center_idx = verts.len() as u32;
-        verts.push(RteTileVertex::new([0.0, 0.0, z1], [0.0, 0.0, 1.0], [0.5, 0.5]));
+        verts.push(RteTileVertex::new(
+            [0.0, 0.0, z1],
+            [0.0, 0.0, 1.0],
+            [0.5, 0.5],
+        ));
         for ix in 0..=seg {
             let (st, ct) = ((ix as f32 / seg as f32) * std::f32::consts::TAU).sin_cos();
             verts.push(RteTileVertex::new(
@@ -2352,7 +2391,11 @@ fn build_beacon_pin_mesh(id: u64, revision: u64, height: f32, radius: f32) -> Co
             } else {
                 [ct * nr, st * nr, nz]
             };
-            verts.push(RteTileVertex::new([ct * r, st * r, z], normal, [u, accent_v]));
+            verts.push(RteTileVertex::new(
+                [ct * r, st * r, z],
+                normal,
+                [u, accent_v],
+            ));
         }
     }
 
@@ -2419,11 +2462,19 @@ fn build_extruded_polygon_mesh(
     // Ear-clipping triangulation for roof (+Z) and floor (-Z)
     let roof_base = verts.len() as u32;
     for p in &ccw_pts {
-        verts.push(RteTileVertex::new([p[0], p[1], height], [0.0, 0.0, 1.0], [0.0, 0.0]));
+        verts.push(RteTileVertex::new(
+            [p[0], p[1], height],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0],
+        ));
     }
     let floor_base = verts.len() as u32;
     for p in &ccw_pts {
-        verts.push(RteTileVertex::new([p[0], p[1], 0.0], [0.0, 0.0, -1.0], [0.0, 0.0]));
+        verts.push(RteTileVertex::new(
+            [p[0], p[1], 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0],
+        ));
     }
 
     let mut rem: Vec<usize> = (0..ccw_pts.len()).collect();
@@ -2619,8 +2670,7 @@ mod quat_orientation_tests {
     }
 
     fn det3(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> f64 {
-        c0[0] * (c1[1] * c2[2] - c1[2] * c2[1])
-            - c1[0] * (c0[1] * c2[2] - c0[2] * c2[1])
+        c0[0] * (c1[1] * c2[2] - c1[2] * c2[1]) - c1[0] * (c0[1] * c2[2] - c0[2] * c2[1])
             + c2[0] * (c0[1] * c1[2] - c0[2] * c1[1])
     }
 
@@ -2669,15 +2719,7 @@ mod quat_orientation_tests {
             let q = [half.sin(), 0.0, 0.0, half.cos()];
             assert!(world.set_orientation_quat(id, q));
             let resolved = world
-                .resolve_object_transform(
-                    id,
-                    DVec3::ZERO,
-                    600.0,
-                    60.0,
-                    false,
-                    morph,
-                    &|_, _| 0.0,
-                )
+                .resolve_object_transform(id, DVec3::ZERO, 600.0, 60.0, false, morph, &|_, _| 0.0)
                 .expect("object transform must resolve");
             let cols = resolved.model_cols;
             assert!((det3(cols[0], cols[1], cols[2]) - 1.0).abs() < 1e-4);
@@ -2713,7 +2755,9 @@ mod quat_orientation_tests {
         );
 
         let obj = world.get(id).unwrap();
-        let stored_q = obj.orientation_quat.expect("orientation_quat must be stored");
+        let stored_q = obj
+            .orientation_quat
+            .expect("orientation_quat must be stored");
         let len = (stored_q[0] * stored_q[0]
             + stored_q[1] * stored_q[1]
             + stored_q[2] * stored_q[2]
@@ -2744,5 +2788,3 @@ mod quat_orientation_tests {
         assert_eq!(world.get(id).unwrap().orientation_quat, None);
     }
 }
-
-

@@ -32,13 +32,13 @@ use crate::geodesy::{
     geodetic_distance_m, geodetic_to_ecef, offset_geodetic_enu_m, wrap_longitude, GeoPosition,
     Geodetic, LocalFrame,
 };
-use crate::ship_impostors::{
-    bake_ship_impostor_atlas, ShipImpostorAtlas, ShipImpostorFrameInput, ShipImpostorInstance,
-    ShipImpostorModelSpec, MAX_SHIP_IMPOSTORS,
-};
 use crate::plugins::{
     sample_land_mask_at, EarthPlugin, EarthPluginFrameContext, EarthPluginHooks,
     EarthWorldSyncContext,
+};
+use crate::ship_impostors::{
+    bake_ship_impostor_atlas, ShipImpostorAtlas, ShipImpostorFrameInput, ShipImpostorInstance,
+    ShipImpostorModelSpec, MAX_SHIP_IMPOSTORS,
 };
 use crate::spatial_seed::{
     evaluate_linear_drift_pose, geo_gradient_noise, scatter_points_in_radius, seed_range_f64,
@@ -258,10 +258,7 @@ impl ShipModelAsset {
     pub fn bytes_for_quality(&self, quality: ShipModelQuality) -> &[u8] {
         match quality {
             ShipModelQuality::High => &self.glb_bytes,
-            ShipModelQuality::Low => self
-                .low_res_glb_bytes
-                .as_deref()
-                .unwrap_or(&self.glb_bytes),
+            ShipModelQuality::Low => self.low_res_glb_bytes.as_deref().unwrap_or(&self.glb_bytes),
         }
     }
 
@@ -896,9 +893,11 @@ impl ShipsPlugin {
 
             let speed_lo = model.speed_range_mps[0].max(0.0);
             let speed_hi = model.speed_range_mps[1].max(speed_lo);
-            let speed_mps =
-                seed_range_f64(splitmix64(sample.seed ^ 0x5350_4545_4400_0003), speed_lo, speed_hi)
-                    * self.config.speed_scale.max(0.0);
+            let speed_mps = seed_range_f64(
+                splitmix64(sample.seed ^ 0x5350_4545_4400_0003),
+                speed_lo,
+                speed_hi,
+            ) * self.config.speed_scale.max(0.0);
 
             let leg_scale =
                 seed_range_f64(splitmix64(sample.seed ^ 0x4C45_4753_4341_4C04), 0.85, 1.15);
@@ -913,8 +912,12 @@ impl ShipsPlugin {
             let leg_cycle = raw_cycles.floor() as i64;
             let u = raw_cycles - (leg_cycle as f64);
             let signed_dist_m = (u - 0.5) * leg_len_m;
-            let pose =
-                evaluate_linear_drift_pose(sample.position, initial_heading_deg, 1.0, signed_dist_m);
+            let pose = evaluate_linear_drift_pose(
+                sample.position,
+                initial_heading_deg,
+                1.0,
+                signed_dist_m,
+            );
 
             // True 3D Euclidean distance from camera eye ECEF so ships stream seamlessly around
             // the viewer (including a 360-deg close safety ring) rather than orbiting only the pivot.
@@ -1103,9 +1106,14 @@ impl EarthPlugin for ShipsPlugin {
                 .clamp(2_500.0, 28_000.0);
             let anchor = if horiz > 1e-4 {
                 let tan_tilt = (horiz / (-fu).max(0.22)).clamp(0.0, 4.5);
-                let lead_m = (ctx.altitude_m.max(2.0) * tan_tilt).clamp(0.0, active_radius_m * 0.36);
-                let shifted =
-                    offset_geodetic_enu_m(eye_ground, (fe / horiz) * lead_m, (fn_ / horiz) * lead_m, 0.0);
+                let lead_m =
+                    (ctx.altitude_m.max(2.0) * tan_tilt).clamp(0.0, active_radius_m * 0.36);
+                let shifted = offset_geodetic_enu_m(
+                    eye_ground,
+                    (fe / horiz) * lead_m,
+                    (fn_ / horiz) * lead_m,
+                    0.0,
+                );
                 Geodetic::new(
                     shifted.lat_deg.clamp(-84.5, 84.5),
                     wrap_longitude(shifted.lon_deg),
@@ -1176,7 +1184,8 @@ impl EarthPlugin for ShipsPlugin {
                             impostor_list.push(ShipImpostorInstance {
                                 ecef_pos: [pos_ecef.x, pos_ecef.y, pos_ecef.z],
                                 heading_deg: ((cand.heading_deg + model.bow_heading_offset_deg)
-                                    .rem_euclid(360.0)) as f32,
+                                    .rem_euclid(360.0))
+                                    as f32,
                                 model_row: meta.row_index,
                                 width_m: meta.full_width_m,
                                 height_m: meta.above_water_height_m,
@@ -1467,10 +1476,16 @@ mod tests {
             .is_some();
 
             if dist_from_shore_m <= 240.0 {
-                assert!(!coastal_ok, "coastal ship must be rejected within 250m cutoff");
+                assert!(
+                    !coastal_ok,
+                    "coastal ship must be rejected within 250m cutoff"
+                );
             }
             if dist_from_shore_m >= 350.0 {
-                assert!(coastal_ok, "coastal ship must be eligible beyond 250m cutoff");
+                assert!(
+                    coastal_ok,
+                    "coastal ship must be eligible beyond 250m cutoff"
+                );
             }
             if dist_from_shore_m <= 1_200.0 {
                 assert!(
@@ -1492,13 +1507,8 @@ mod tests {
         // Deep inland location (Kansas, USA: 39.0°N, -98.0°W) where global Natural Earth mask == 1.0,
         // even if a synthetic water patch existed locally (e.g. a lake or reservoir).
         let inland = Geodetic::new(39.0, -98.0, 0.0);
-        let water_only = SurfaceDistanceField::from_water_mask(
-            inland,
-            4_000.0,
-            64,
-            64,
-            &vec![1.0f32; 64 * 64],
-        );
+        let water_only =
+            SurfaceDistanceField::from_water_mask(inland, 4_000.0, 64, 64, &vec![1.0f32; 64 * 64]);
         let container = ShipModelAsset::open_sea_preset("container_ship", Vec::<u8>::new())
             .with_max_global_land_mask(0.25);
 
@@ -1521,7 +1531,10 @@ mod tests {
         assert_eq!(fade_progress_to_alpha(0.997), 1.0);
         assert_eq!(fade_progress_to_alpha(0.0), 0.0);
         let mid = fade_progress_to_alpha(0.5);
-        assert!((mid - 0.5).abs() < 1e-4, "smoothstep(0.5) should equal 0.5, got {mid}");
+        assert!(
+            (mid - 0.5).abs() < 1e-4,
+            "smoothstep(0.5) should equal 0.5, got {mid}"
+        );
         assert!(fade_progress_to_alpha(0.25) < mid);
         assert!(fade_progress_to_alpha(0.75) > mid);
     }
@@ -1540,7 +1553,10 @@ mod tests {
         let dual = ShipModelAsset::from_glb_bytes("dual", vec![10, 20, 30])
             .with_low_res_glb_bytes(vec![4, 5]);
         assert!(dual.has_distinct_low_res());
-        assert_eq!(dual.bytes_for_quality(ShipModelQuality::High), &[10, 20, 30]);
+        assert_eq!(
+            dual.bytes_for_quality(ShipModelQuality::High),
+            &[10, 20, 30]
+        );
         assert_eq!(dual.bytes_for_quality(ShipModelQuality::Low), &[4, 5]);
     }
 }

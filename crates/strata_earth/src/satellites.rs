@@ -677,7 +677,8 @@ pub fn propagate_satellite_ecef(
     unix_utc_s: f64,
     sun_dir_ecef: [f32; 3],
 ) -> PropagatedSatellite {
-    let (ecef_m, altitude_m, sunlit) = propagate_satellite_ecef_core(elem, unix_utc_s, sun_dir_ecef);
+    let (ecef_m, altitude_m, sunlit) =
+        propagate_satellite_ecef_core(elem, unix_utc_s, sun_dir_ecef);
     PropagatedSatellite {
         name: elem.name.clone(),
         ecef_m,

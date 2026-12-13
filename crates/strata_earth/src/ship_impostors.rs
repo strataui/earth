@@ -104,11 +104,15 @@ fn sample_albedo(mesh: &WeatherMesh, uv: [f32; 2], vcol: [f32; 4]) -> [f32; 4] {
         mesh.base_color_factor[3] * vcol[3],
     ];
     if let Some(ref tex) = mesh.albedo_texture {
-        if tex.width > 0 && tex.height > 0 && tex.rgba8.len() >= (tex.width * tex.height * 4) as usize {
+        if tex.width > 0
+            && tex.height > 0
+            && tex.rgba8.len() >= (tex.width * tex.height * 4) as usize
+        {
             let u = uv[0].rem_euclid(1.0);
             let v = uv[1].rem_euclid(1.0);
             let px = ((u * (tex.width as f32 - 1.0)).round() as usize).min(tex.width as usize - 1);
-            let py = ((v * (tex.height as f32 - 1.0)).round() as usize).min(tex.height as usize - 1);
+            let py =
+                ((v * (tex.height as f32 - 1.0)).round() as usize).min(tex.height as usize - 1);
             let o = (py * tex.width as usize + px) * 4;
             c[0] *= tex.rgba8[o] as f32 / 255.0;
             c[1] *= tex.rgba8[o + 1] as f32 / 255.0;
@@ -159,12 +163,28 @@ pub fn bake_ship_impostor_atlas(specs: &[ShipImpostorModelSpec]) -> ShipImpostor
             }
         }
         let has_geo = min_p[0].is_finite() && max_p[0].is_finite();
-        let span_x = if has_geo { (max_p[0] - min_p[0]).max(0.0) } else { 1.0 };
-        let span_y = if has_geo { (max_p[1] - min_p[1]).max(0.0) } else { 1.0 };
+        let span_x = if has_geo {
+            (max_p[0] - min_p[0]).max(0.0)
+        } else {
+            1.0
+        };
+        let span_y = if has_geo {
+            (max_p[1] - min_p[1]).max(0.0)
+        } else {
+            1.0
+        };
         let major = span_x.max(span_y).max(1e-4);
         let scale = (spec.target_length_m.max(1.0) as f32) / major;
-        let cx = if has_geo { 0.5 * (min_p[0] + max_p[0]) } else { 0.0 };
-        let cy = if has_geo { 0.5 * (min_p[1] + max_p[1]) } else { 0.0 };
+        let cx = if has_geo {
+            0.5 * (min_p[0] + max_p[0])
+        } else {
+            0.0
+        };
+        let cy = if has_geo {
+            0.5 * (min_p[1] + max_p[1])
+        } else {
+            0.0
+        };
         let z_water_raw = if has_geo {
             min_p[2] + spec.waterline_y_norm
         } else {
@@ -177,7 +197,11 @@ pub fn bake_ship_impostor_atlas(specs: &[ShipImpostorModelSpec]) -> ShipImpostor
             let ly = (p[1] - cy) * scale;
             let lz = (p[2] - z_water_raw) * scale;
             // Apply bow heading offset clockwise around +Z so bow aligns with +Y.
-            [lx * bow_cos + ly * bow_sin, -lx * bow_sin + ly * bow_cos, lz]
+            [
+                lx * bow_cos + ly * bow_sin,
+                -lx * bow_sin + ly * bow_cos,
+                lz,
+            ]
         };
         let xform_norm = |n: [f32; 3]| -> [f32; 3] {
             let nx = n[0] * bow_cos + n[1] * bow_sin;
@@ -240,7 +264,8 @@ pub fn bake_ship_impostor_atlas(specs: &[ShipImpostorModelSpec]) -> ShipImpostor
                     let i0 = m.indices[t * 3] as usize;
                     let i1 = m.indices[t * 3 + 1] as usize;
                     let i2 = m.indices[t * 3 + 2] as usize;
-                    if i0 >= m.positions.len() || i1 >= m.positions.len() || i2 >= m.positions.len() {
+                    if i0 >= m.positions.len() || i1 >= m.positions.len() || i2 >= m.positions.len()
+                    {
                         continue;
                     }
                     let p0 = xform_pos(m.positions[i0]);
@@ -282,17 +307,9 @@ pub fn bake_ship_impostor_atlas(specs: &[ShipImpostorModelSpec]) -> ShipImpostor
                     let inv_area = 1.0 / area;
 
                     let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as usize;
-                    let max_x = s0[0]
-                        .max(s1[0])
-                        .max(s2[0])
-                        .ceil()
-                        .min((ss_w - 1) as f32) as usize;
+                    let max_x = s0[0].max(s1[0]).max(s2[0]).ceil().min((ss_w - 1) as f32) as usize;
                     let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as usize;
-                    let max_y = s0[1]
-                        .max(s1[1])
-                        .max(s2[1])
-                        .ceil()
-                        .min((ss_h - 1) as f32) as usize;
+                    let max_y = s0[1].max(s1[1]).max(s2[1]).ceil().min((ss_h - 1) as f32) as usize;
 
                     for py in min_y..=max_y {
                         for px in min_x..=max_x {
@@ -338,9 +355,13 @@ pub fn bake_ship_impostor_atlas(specs: &[ShipImpostorModelSpec]) -> ShipImpostor
                                 nw[0] * cam_up[0] + nw[1] * cam_up[1] + nw[2] * cam_up[2],
                                 nw[0] * cam_dir[0] + nw[1] * cam_dir[1] + nw[2] * cam_dir[2],
                             ];
-                            let nl = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt().max(1e-5);
-                            let ndotl = ((nv[0] * light_v[0] + nv[1] * light_v[1] + nv[2] * light_v[2]) / nl)
-                                .max(0.0);
+                            let nl = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2])
+                                .sqrt()
+                                .max(1e-5);
+                            let ndotl =
+                                ((nv[0] * light_v[0] + nv[1] * light_v[1] + nv[2] * light_v[2])
+                                    / nl)
+                                    .max(0.0);
                             let shade = 0.56 + 0.44 * ndotl;
 
                             ss_depth[pidx] = depth;
@@ -376,12 +397,14 @@ pub fn bake_ship_impostor_atlas(specs: &[ShipImpostorModelSpec]) -> ShipImpostor
                     let out_o = ((dst_y0 + cy) * (IMPOSTOR_ATLAS_W as usize) + (dst_x0 + cx)) * 4;
                     if a_sum > 0.0 {
                         let inv_a = 1.0 / a_sum;
-                        atlas_rgba[out_o] = ((rgb[0] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        atlas_rgba[out_o] =
+                            ((rgb[0] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
                         atlas_rgba[out_o + 1] =
                             ((rgb[1] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
                         atlas_rgba[out_o + 2] =
                             ((rgb[2] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
-                        atlas_rgba[out_o + 3] = ((a_sum * 0.25).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        atlas_rgba[out_o + 3] =
+                            ((a_sum * 0.25).clamp(0.0, 1.0) * 255.0).round() as u8;
                     }
                 }
             }
@@ -857,7 +880,12 @@ impl ShipImpostorDeviceState {
             return;
         }
 
-        self.ensure_pipeline(ctx.device, ctx.color_format, ctx.depth_format, ctx.sample_count);
+        self.ensure_pipeline(
+            ctx.device,
+            ctx.color_format,
+            ctx.depth_format,
+            ctx.sample_count,
+        );
         self.ensure_atlas_uploaded(ctx.device, ctx.queue, atlas);
 
         let count = input.instances.len().min(MAX_SHIP_IMPOSTORS);
@@ -886,8 +914,19 @@ impl ShipImpostorDeviceState {
                 ],
             );
             push_vec4(ib, [fwd.x as f32, fwd.y as f32, fwd.z as f32, inst.width_m]);
-            push_vec4(ib, [stbd.x as f32, stbd.y as f32, stbd.z as f32, inst.height_m]);
-            push_vec4(ib, [lf.up.x as f32, lf.up.y as f32, lf.up.z as f32, inst.length_m]);
+            push_vec4(
+                ib,
+                [stbd.x as f32, stbd.y as f32, stbd.z as f32, inst.height_m],
+            );
+            push_vec4(
+                ib,
+                [
+                    lf.up.x as f32,
+                    lf.up.y as f32,
+                    lf.up.z as f32,
+                    inst.length_m,
+                ],
+            );
             push_vec4(ib, [inst.model_row as f32, inst.speed_mps, 0.0, 0.0]);
         }
 
@@ -909,7 +948,12 @@ impl ShipImpostorDeviceState {
         push_mat4(ub, ctx.camera.view_proj_rte);
         push_vec4(
             ub,
-            [ctx.camera.sun_dir[0], ctx.camera.sun_dir[1], ctx.camera.sun_dir[2], sun_elev],
+            [
+                ctx.camera.sun_dir[0],
+                ctx.camera.sun_dir[1],
+                ctx.camera.sun_dir[2],
+                sun_elev,
+            ],
         );
         push_vec4(
             ub,
@@ -931,7 +975,12 @@ impl ShipImpostorDeviceState {
         );
         push_vec4(
             ub,
-            [sky_horizon[0], sky_horizon[1], sky_horizon[2], input.map_2d_morph],
+            [
+                sky_horizon[0],
+                sky_horizon[1],
+                sky_horizon[2],
+                input.map_2d_morph,
+            ],
         );
 
         let ubuf = self.uniform_buf.as_ref().unwrap();
@@ -953,7 +1002,9 @@ impl ShipImpostorDeviceState {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.atlas_tex.as_ref().unwrap().1),
+                    resource: wgpu::BindingResource::TextureView(
+                        &self.atlas_tex.as_ref().unwrap().1,
+                    ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -973,10 +1024,12 @@ impl ShipImpostorDeviceState {
 mod tests {
     use super::*;
     use crate::geodesy::{geodetic_to_ecef, Geodetic};
-    use strata_render::gpu_ext::GpuSceneExtension;
-    use strata_render::scene3d::{RetainedCameraUniforms, RetainedScene3D, RetainedTerrainFrame, Scene3D};
-    use strata_render::Wgpu3DRenderer;
     use std::sync::Mutex;
+    use strata_render::gpu_ext::GpuSceneExtension;
+    use strata_render::scene3d::{
+        RetainedCameraUniforms, RetainedScene3D, RetainedTerrainFrame, Scene3D,
+    };
+    use strata_render::Wgpu3DRenderer;
 
     struct StandaloneImpostorExt {
         pass: GpuShipImpostorPass,

@@ -459,10 +459,7 @@ fn bake_tile_pack_for_provider(
                     let dyn_img = match image::load_from_memory(&raw) {
                         Ok(d) => d,
                         Err(e) => {
-                            err_ref
-                                .lock()
-                                .unwrap()
-                                .push(format!("{key:?} decode: {e}"));
+                            err_ref.lock().unwrap().push(format!("{key:?} decode: {e}"));
                             continue;
                         }
                     };
@@ -622,8 +619,11 @@ fn main() {
     }
 
     let manifest_json = manifest.to_json_string();
-    write_file_atomic(&args.out_dir.join("manifest.json"), manifest_json.as_bytes())
-        .expect("write manifest.json");
+    write_file_atomic(
+        &args.out_dir.join("manifest.json"),
+        manifest_json.as_bytes(),
+    )
+    .expect("write manifest.json");
     println!(
         "[bake_assets] complete -> {}",
         args.out_dir.join("manifest.json").display()

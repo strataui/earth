@@ -265,7 +265,11 @@ impl Default for EarthControlsConfig {
 }
 
 /// Updates live modifier state from a W3C DOM `KeyboardEvent.key` string when routed via DOM listeners.
-pub(crate) fn update_modifiers_from_dom_key(mods: &mut EarthModifiers, dom_key: &str, pressed: bool) {
+pub(crate) fn update_modifiers_from_dom_key(
+    mods: &mut EarthModifiers,
+    dom_key: &str,
+    pressed: bool,
+) {
     match dom_key {
         "Shift" | "ShiftLeft" | "ShiftRight" => mods.shift = pressed,
         "Control" | "ControlLeft" | "ControlRight" => mods.ctrl = pressed,

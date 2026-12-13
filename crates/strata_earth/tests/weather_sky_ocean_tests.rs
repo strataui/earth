@@ -97,37 +97,55 @@ fn open_meteo_weather_json_parses_temperature_wind_clouds_and_storm_optics() {
     );
 
     assert!(low_snap.source_live);
-    assert!(low_snap.atmosphere.phase.rain > 0.9, "warm valley must be rain");
-    assert!(high_snap.atmosphere.phase.snow > 0.85, "cold 1500m altitude must transition to snow");
-    assert!(low_snap.storm_darkness > 0.65, "heavy rain WMO 65 must darken sky & clouds");
+    assert!(
+        low_snap.atmosphere.phase.rain > 0.9,
+        "warm valley must be rain"
+    );
+    assert!(
+        high_snap.atmosphere.phase.snow > 0.85,
+        "cold 1500m altitude must transition to snow"
+    );
+    assert!(
+        low_snap.storm_darkness > 0.65,
+        "heavy rain WMO 65 must darken sky & clouds"
+    );
     assert!(low_snap.precipitation_intensity > 0.8);
-    assert!(high_snap.wind.speed_mps > low_snap.wind.speed_mps, "upper 850hPa wind is faster");
+    assert!(
+        high_snap.wind.speed_mps > low_snap.wind.speed_mps,
+        "upper 850hPa wind is faster"
+    );
 }
 
 #[test]
 fn unified_base_weather_api_coherently_drives_sky_clouds_precipitation_and_ocean() {
-    let storm_provider = Arc::new(FnWeatherProvider(|query: WeatherQuery, fallback: &BaseWeatherConfig| {
-        let mut atmo = fallback
-            .atmosphere
-            .evaluate(query.lat_deg, query.altitude_msl_m, query.ground_elevation_m);
-        let wind = WindVector::new(19.0, 135.0);
-        atmo.wind_mps = Some(wind.to_enu_mps());
-        WeatherSnapshot {
-            atmosphere: atmo,
-            wind,
-            cloud_cover: 0.92,
-            precipitation_intensity: 1.2,
-            storm_darkness: 0.82,
-            visibility_m: 4_200.0,
-            wmo_code: Some(65),
-            source_live: false,
-        }
-    }));
+    let storm_provider = Arc::new(FnWeatherProvider(
+        |query: WeatherQuery, fallback: &BaseWeatherConfig| {
+            let mut atmo = fallback.atmosphere.evaluate(
+                query.lat_deg,
+                query.altitude_msl_m,
+                query.ground_elevation_m,
+            );
+            let wind = WindVector::new(19.0, 135.0);
+            atmo.wind_mps = Some(wind.to_enu_mps());
+            WeatherSnapshot {
+                atmosphere: atmo,
+                wind,
+                cloud_cover: 0.92,
+                precipitation_intensity: 1.2,
+                storm_darkness: 0.82,
+                visibility_m: 4_200.0,
+                wmo_code: Some(65),
+                source_live: false,
+            }
+        },
+    ));
 
     // Off coast of California over open water
     let mut input = local_input(36.2, -122.4, 1_400.0);
     input.local_atmosphere = LocalAtmosphereConfig::realistic();
-    input.base_weather = BaseWeatherConfig::default().enabled().with_base_temp_c(12.0);
+    input.base_weather = BaseWeatherConfig::default()
+        .enabled()
+        .with_base_temp_c(12.0);
     input.ocean_waves = OceanWavesConfig::enabled().with_sync_with_weather(true);
     // Note: precipitation.enabled is false, yet sync_with_base_weather == true so base_weather activates it automatically!
     input.precipitation.enabled = false;
@@ -149,14 +167,18 @@ fn unified_base_weather_api_coherently_drives_sky_clouds_precipitation_and_ocean
 
     // 2. 2.5D Clouds darken to brooding storm slate & boost cover
     assert!(
-        frame.camera.cloud_tint_rgb[0] < 0.65 && frame.camera.cloud_tint_rgb[2] > frame.camera.cloud_tint_rgb[0],
+        frame.camera.cloud_tint_rgb[0] < 0.65
+            && frame.camera.cloud_tint_rgb[2] > frame.camera.cloud_tint_rgb[0],
         "storm clouds should tint darker slate-blue, got {:?}",
         frame.camera.cloud_tint_rgb
     );
     assert!(frame.camera.cloud_25d_cover_boost > 0.7);
 
     // 3. Precipitation automatically activates with matching wind vector (19 m/s SE = +13.43 E, -13.43 N)
-    assert!(!frame.particle_layers.is_empty(), "base weather storm must emit precipitation");
+    assert!(
+        !frame.particle_layers.is_empty(),
+        "base weather storm must emit precipitation"
+    );
     let p0 = &frame.particle_layers[0];
     assert!(
         (p0.motion_params[1] - 13.435).abs() < 0.3 && (p0.motion_params[2] + 13.435).abs() < 0.3,
@@ -172,7 +194,10 @@ fn unified_base_weather_api_coherently_drives_sky_clouds_precipitation_and_ocean
     let dir_dot = (ocean.train_a.dir_en[0] * expected_dir[0]
         + ocean.train_a.dir_en[1] * expected_dir[1])
         / 19.0;
-    assert!(dir_dot > 0.99, "ocean wave train direction must align with unified wind");
+    assert!(
+        dir_dot > 0.99,
+        "ocean wave train direction must align with unified wind"
+    );
 }
 
 #[test]
@@ -193,7 +218,10 @@ fn local_atmosphere_defaults_are_conservative_and_realistic_preset_enables_all_2
     assert_eq!(cam_real.night_stars_25d, 1.0);
     assert_eq!(cam_real.terrain_25d_lighting, 1.0);
     assert!(cam_real.terrain_25d_shadows > 0.8);
-    assert!(cam_real.city_lights_intensity > 0.8, "2.5D night city lights allowed with realistic night sync");
+    assert!(
+        cam_real.city_lights_intensity > 0.8,
+        "2.5D night city lights allowed with realistic night sync"
+    );
 }
 
 #[test]
@@ -207,7 +235,10 @@ fn zoomed_out_precipitation_emits_far_field_curtains_and_eliminates_panning_stat
     let mut vp = EarthViewport::new(&input, Box::new(MemoryTileSource::default()));
     vp.sync_now();
 
-    let f0 = vp.retained_scene().snapshot_terrain().expect("initial snow frame");
+    let f0 = vp
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("initial snow frame");
     assert!(
         f0.particle_layers.len() >= 3,
         "zoomed-out 1700m snow must emit 3 nested shells (near, mid, far curtain), got {}",
@@ -217,13 +248,19 @@ fn zoomed_out_precipitation_emits_far_field_curtains_and_eliminates_panning_stat
         .particle_layers
         .iter()
         .any(|l| matches!(l.sprite, RetainedParticleSprite::ProceduralCurtain));
-    assert!(has_curtain, "far-field ProceduralCurtain shell must be emitted at 1700m AGL");
+    assert!(
+        has_curtain,
+        "far-field ProceduralCurtain shell must be emitted at 1700m AGL"
+    );
 
     let has_forward_bias = f0.particle_layers.iter().any(|l| {
         let b = l.forward_bias_world;
         (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt() > 10.0
     });
-    assert!(has_forward_bias, "oblique camera must shift precipitation volume forward into frustum");
+    assert!(
+        has_forward_bias,
+        "oblique camera must shift precipitation volume forward into frustum"
+    );
 
     let near0 = f0
         .particle_layers
@@ -237,7 +274,10 @@ fn zoomed_out_precipitation_emits_far_field_curtains_and_eliminates_panning_stat
     panned_cam.focus.lon_deg += 0.0021;
     vp.update_camera(&panned_cam, 1440.0, 900.0);
 
-    let f1 = vp.retained_scene().snapshot_terrain().expect("panned snow frame");
+    let f1 = vp
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("panned snow frame");
     let near1 = f1
         .particle_layers
         .iter()
@@ -268,14 +308,24 @@ fn ocean_wind_crossfade_is_monotonic_without_phase_jump_and_coastal_sdf_is_exact
         plugin.step_wind_state(0.1, 1.0, 4.0, WindVector::new(22.0, 150.0));
         let (wa, wb) = plugin.current_train_weights();
         assert!((wa + wb - 1.0).abs() < 1e-4, "weights must sum to 1.0");
-        assert!(wb >= prev_wb, "target wind weight must increase monotonically during fade");
+        assert!(
+            wb >= prev_wb,
+            "target wind weight must increase monotonically during fade"
+        );
         prev_wb = wb;
     }
-    assert!(prev_wb > 0.4 && prev_wb < 0.65, "at t=2.0s of 4.0s fade, wb should be ~0.5, got {prev_wb}");
+    assert!(
+        prev_wb > 0.4 && prev_wb < 0.65,
+        "at t=2.0s of 4.0s fade, wb should be ~0.5, got {prev_wb}"
+    );
     for _ in 0..30 {
         plugin.step_wind_state(0.1, 1.0, 4.0, WindVector::new(22.0, 150.0));
     }
-    assert_eq!(plugin.current_train_weights(), (1.0, 0.0), "fade completes cleanly into train_a");
+    assert_eq!(
+        plugin.current_train_weights(),
+        (1.0, 0.0),
+        "fade completes cleanly into train_a"
+    );
 
     // 2. Verify O(N) Euclidean Distance Transform coastal SDF grid (land on West x<16, water on East x>=16)
     let w = 64usize;
@@ -294,18 +344,27 @@ fn ocean_wind_crossfade_is_monotonic_without_phase_jump_and_coastal_sdf_is_exact
     let o_mid = (32 * w + 26) * 4;
     assert_eq!(rgba[o_mid], 255, "water pixel must have R=255");
     let d_norm = rgba[o_mid + 1] as f32 / 255.0;
-    assert!((d_norm - 0.55).abs() < 0.03, "expected shore distance norm ~0.55, got {d_norm}");
+    assert!(
+        (d_norm - 0.55).abs() < 0.03,
+        "expected shore distance norm ~0.55, got {d_norm}"
+    );
     // Shoreward normal points TOWARD land (West = -1.0 East => B ~ 0, A ~ 128)!
     let dir_e = (rgba[o_mid + 2] as f32 / 255.0) * 2.0 - 1.0;
     let dir_n = (rgba[o_mid + 3] as f32 / 255.0) * 2.0 - 1.0;
-    assert!(dir_e < -0.95 && dir_n.abs() < 0.05, "shoreward normal must point West (-1, 0), got ({dir_e}, {dir_n})");
+    assert!(
+        dir_e < -0.95 && dir_n.abs() < 0.05,
+        "shoreward normal must point West (-1, 0), got ({dir_e}, {dir_n})"
+    );
 
     // 3. Verify coastal_shoaling == false emits zero coastal SDF texture (zero CPU overhead!)
     let mut sea_no_coast = local_input(24.0, -156.0, 3_000.0);
     sea_no_coast.ocean_waves = OceanWavesConfig::enabled().with_coastal_shoaling(false);
     let vp_open = EarthViewport::new(&sea_no_coast, Box::new(MemoryTileSource::default()));
     vp_open.sync_now();
-    let f_open = vp_open.retained_scene().snapshot_terrain().expect("open sea frame");
+    let f_open = vp_open
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("open sea frame");
     let oc_open = f_open.ocean.as_ref().expect("open sea ocean");
     assert!(!oc_open.coastal_shoaling && oc_open.coastal_sdf.is_none());
 
@@ -314,7 +373,10 @@ fn ocean_wind_crossfade_is_monotonic_without_phase_jump_and_coastal_sdf_is_exact
     coast_in.ocean_waves = OceanWavesConfig::enabled().with_coastal_shoaling(true);
     let vp_coast = EarthViewport::new(&coast_in, Box::new(MemoryTileSource::default()));
     vp_coast.sync_now();
-    let f_coast = vp_coast.retained_scene().snapshot_terrain().expect("coastal frame");
+    let f_coast = vp_coast
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("coastal frame");
     let oc_coast = f_coast.ocean.as_ref().expect("coastal ocean");
     assert!(oc_coast.coastal_shoaling);
     let sdf_tex = oc_coast.coastal_sdf.as_ref().expect("coastal SDF texture");
@@ -329,7 +391,10 @@ fn coastal_shoaling_main_thread_is_o1_and_unchanged_pan_preserves_sdf_revision()
     let mut vp = EarthViewport::new(&input, Box::new(MemoryTileSource::default()));
     vp.sync_now();
 
-    let f0 = vp.retained_scene().snapshot_terrain().expect("coastal frame 0");
+    let f0 = vp
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("coastal frame 0");
     let oc0 = f0.ocean.as_ref().expect("coastal ocean 0");
     let sdf0 = oc0.coastal_sdf.as_ref().expect("coastal SDF 0");
     assert_eq!(sdf0.width, 256);
@@ -353,7 +418,10 @@ fn coastal_shoaling_main_thread_is_o1_and_unchanged_pan_preserves_sdf_revision()
     );
 
     vp.sync_now();
-    let f1 = vp.retained_scene().snapshot_terrain().expect("coastal frame 1");
+    let f1 = vp
+        .retained_scene()
+        .snapshot_terrain()
+        .expect("coastal frame 1");
     let oc1 = f1.ocean.as_ref().expect("coastal ocean 1");
     let sdf1 = oc1.coastal_sdf.as_ref().expect("coastal SDF 1");
     assert_eq!(
@@ -428,4 +496,3 @@ fn surface_distance_field_opt_in_works_without_ocean_waves_and_shares_single_pas
     assert_eq!(shared_field.revision(), sdf_tex.revision);
     assert_eq!(shared_field.resolution(), (sdf_tex.width, sdf_tex.height));
 }
-

@@ -761,11 +761,18 @@ fn test_elevation_above_max_zoom_samples_ancestor_quadrant_seamlessly() {
                 for r in 0..n {
                     let a = m.vertices[r * n + (n - 1)].pos_u;
                     let b = right.vertices[r * n].pos_u;
-                    let d = ((m.center_ecef[0] + a[0] as f64 - (right.center_ecef[0] + b[0] as f64)).powi(2)
-                        + (m.center_ecef[1] + a[1] as f64 - (right.center_ecef[1] + b[1] as f64)).powi(2)
-                        + (m.center_ecef[2] + a[2] as f64 - (right.center_ecef[2] + b[2] as f64)).powi(2))
+                    let d = ((m.center_ecef[0] + a[0] as f64
+                        - (right.center_ecef[0] + b[0] as f64))
+                        .powi(2)
+                        + (m.center_ecef[1] + a[1] as f64 - (right.center_ecef[1] + b[1] as f64))
+                            .powi(2)
+                        + (m.center_ecef[2] + a[2] as f64 - (right.center_ecef[2] + b[2] as f64))
+                            .powi(2))
                     .sqrt();
-                    assert!(d < 0.05, "east-west seam gap within z=15 parent at ({lvl},{col},{row}): {d}m");
+                    assert!(
+                        d < 0.05,
+                        "east-west seam gap within z=15 parent at ({lvl},{col},{row}): {d}m"
+                    );
                 }
             }
         }
@@ -775,11 +782,18 @@ fn test_elevation_above_max_zoom_samples_ancestor_quadrant_seamlessly() {
                 for c in 0..n {
                     let a = m.vertices[c].pos_u;
                     let b = south.vertices[(n - 1) * n + c].pos_u;
-                    let d = ((m.center_ecef[0] + a[0] as f64 - (south.center_ecef[0] + b[0] as f64)).powi(2)
-                        + (m.center_ecef[1] + a[1] as f64 - (south.center_ecef[1] + b[1] as f64)).powi(2)
-                        + (m.center_ecef[2] + a[2] as f64 - (south.center_ecef[2] + b[2] as f64)).powi(2))
+                    let d = ((m.center_ecef[0] + a[0] as f64
+                        - (south.center_ecef[0] + b[0] as f64))
+                        .powi(2)
+                        + (m.center_ecef[1] + a[1] as f64 - (south.center_ecef[1] + b[1] as f64))
+                            .powi(2)
+                        + (m.center_ecef[2] + a[2] as f64 - (south.center_ecef[2] + b[2] as f64))
+                            .powi(2))
                     .sqrt();
-                    assert!(d < 0.05, "north-south seam gap within z=15 parent at ({lvl},{col},{row}): {d}m");
+                    assert!(
+                        d < 0.05,
+                        "north-south seam gap within z=15 parent at ({lvl},{col},{row}): {d}m"
+                    );
                 }
             }
         }
@@ -1111,12 +1125,8 @@ fn morph_2d_to_3d_transition_preserves_closed_north_pole_cap_and_polar_tiles() {
     //    every y == 0 tile's north edge must converge to a single watertight north-pole apex
     //    across all longitudes (no curved horizontal collar or cap hole).
     for &morph_t in &[0.0f64, 0.02, 0.15, 0.35, 0.55, 0.70, 0.78, 0.85] {
-        let morph = stabilized_surface_morph(
-            cam.focus,
-            morph_t,
-            morph_t,
-            TileProjection::WebMercator,
-        );
+        let morph =
+            stabilized_surface_morph(cam.focus, morph_t, morph_t, TileProjection::WebMercator);
         let grid = 9usize;
         let mut ref_apex: Option<[f64; 3]> = None;
         for x in 0..4u32 {
@@ -1268,8 +1278,8 @@ fn morph_2d_to_3d_transition_preserves_closed_north_pole_cap_and_polar_tiles() {
 #[test]
 fn grazing_pitch_preserves_terrain_relief_lod_and_oblique_mesh_fidelity() {
     use strata_earth::{
-        traverse_quadtree_lod_frustum6_with_relief, EarthInput, EarthOrbitController, EarthViewMode,
-        IdleLodParams, MemoryTileSource, RetainedTerrainBuilder, TileProjection,
+        traverse_quadtree_lod_frustum6_with_relief, EarthInput, EarthOrbitController,
+        EarthViewMode, IdleLodParams, MemoryTileSource, RetainedTerrainBuilder, TileProjection,
         MAX_QUADTREE_LEAVES,
     };
     use strata_render::camera64::DVec3;
@@ -1395,10 +1405,3 @@ fn grazing_pitch_preserves_terrain_relief_lod_and_oblique_mesh_fidelity() {
         "nadir view above 420m should stay at base_grid without oblique 33x33 expansion, got max {nadir_max_verts} verts"
     );
 }
-
-
-
-
-
-
-

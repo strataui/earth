@@ -64,7 +64,11 @@ fn rotate_vec_axis_angle(v: DVec3, axis: DVec3, angle_rad: f64) -> DVec3 {
 #[inline]
 fn unit_dir_to_lat_lon(dir: [f64; 3]) -> (f64, f64) {
     let d = normalize3(dir);
-    let lat = d[2].clamp(-1.0, 1.0).asin().to_degrees().clamp(-89.95, 89.95);
+    let lat = d[2]
+        .clamp(-1.0, 1.0)
+        .asin()
+        .to_degrees()
+        .clamp(-89.95, 89.95);
     let lon = d[1].atan2(d[0]).to_degrees();
     (lat, lon)
 }
@@ -82,7 +86,11 @@ fn lat_lon_to_unit_dir(lat_deg: f64, lon_deg: f64) -> [f64; 3] {
 fn up_dir_from_heading(lat_deg: f64, lon_deg: f64, heading_deg: f64) -> [f64; 3] {
     let frame = LocalFrame::at(lat_deg, lon_deg);
     let h = heading_deg.to_radians();
-    let dir = frame.north.scale(h.cos()).add(frame.east.scale(h.sin())).normalize();
+    let dir = frame
+        .north
+        .scale(h.cos())
+        .add(frame.east.scale(h.sin()))
+        .normalize();
     [dir.x, dir.y, dir.z]
 }
 
@@ -260,7 +268,12 @@ impl EarthOrbitController {
     /// - Full 3D orbital space (`>= 250 km`): strictly `0.0°` (initial full-3D pitch).
     #[inline]
     pub fn max_tilt_for_range(range_m: f64) -> f64 {
-        84.0 * (1.0 - smoothstep(FULL_25D_PITCH_TAPER_START_M, FULL_3D_PITCH_CUTOFF_M, range_m))
+        84.0 * (1.0
+            - smoothstep(
+                FULL_25D_PITCH_TAPER_START_M,
+                FULL_3D_PITCH_CUTOFF_M,
+                range_m,
+            ))
     }
 
     #[inline]
@@ -448,13 +461,17 @@ impl EarthOrbitController {
             .max(end_range_3d_m)
             .min(MAX_RANGE_M);
 
-        let climb_ln = (apex_range_m / start_range_m.max(MIN_RANGE_M)).max(1.0).ln();
+        let climb_ln = (apex_range_m / start_range_m.max(MIN_RANGE_M))
+            .max(1.0)
+            .ln();
         let ascent_s = (0.38 + climb_ln * 0.085).clamp(0.40, 1.45);
 
         let angular_deg = central_angle_rad.to_degrees();
         let slew_s = (0.35 + (angular_deg / 180.0) * 0.95).clamp(0.35, 1.30);
 
-        let drop_ln = (apex_range_m / end_range_3d_m.max(MIN_RANGE_M)).max(1.0).ln();
+        let drop_ln = (apex_range_m / end_range_3d_m.max(MIN_RANGE_M))
+            .max(1.0)
+            .ln();
         let descent_s = (0.38 + drop_ln * 0.095).clamp(0.40, 1.55);
 
         let slew_start_s = ascent_s * 0.85;
@@ -518,7 +535,11 @@ impl EarthOrbitController {
     }
 
     #[inline]
-    fn raw_camera_and_up(&self, is_2d: bool, ground_elev_m: f64) -> (EarthCamera, Option<[f64; 3]>) {
+    fn raw_camera_and_up(
+        &self,
+        is_2d: bool,
+        ground_elev_m: f64,
+    ) -> (EarthCamera, Option<[f64; 3]>) {
         let gw = self.ground_focus_weight(is_2d);
         let focus_h = ground_elev_m * gw;
         let lat = if is_2d {
@@ -539,14 +560,10 @@ impl EarthOrbitController {
 
         let horiz = self.range_m * tilt_rad.sin();
         let up_offset = self.range_m * tilt_rad.cos();
-        let eye_offset_m = [
-            -horiz * h_rad.sin(),
-            -horiz * h_rad.cos(),
-            up_offset,
-        ];
+        let eye_offset_m = [-horiz * h_rad.sin(), -horiz * h_rad.cos(), up_offset];
 
-        let near_m = (up_offset.min(self.range_m).max(GROUND_CLEARANCE_M) * 0.004)
-            .clamp(0.35, 20_000.0);
+        let near_m =
+            (up_offset.min(self.range_m).max(GROUND_CLEARANCE_M) * 0.004).clamp(0.35, 20_000.0);
         let cam = EarthCamera {
             focus: Geodetic::new(lat, self.lon_deg, focus_h),
             aim_offset_m: [0.0, 0.0, 0.0],
@@ -608,9 +625,9 @@ impl EarthOrbitController {
             let new_u = cam.eye_offset_m[2] + lift;
             if new_u < dist {
                 let target_horiz = (dist * dist - new_u * new_u).max(0.0).sqrt();
-                let cur_horiz =
-                    (cam.eye_offset_m[0] * cam.eye_offset_m[0] + cam.eye_offset_m[1] * cam.eye_offset_m[1])
-                        .sqrt();
+                let cur_horiz = (cam.eye_offset_m[0] * cam.eye_offset_m[0]
+                    + cam.eye_offset_m[1] * cam.eye_offset_m[1])
+                    .sqrt();
                 if cur_horiz > 1e-6 {
                     let s = target_horiz / cur_horiz;
                     cam.eye_offset_m[0] *= s;
@@ -639,7 +656,8 @@ impl EarthOrbitController {
                     let probe_d = (eye_dist * 0.12).clamp(4.0, 28.0);
                     let probe_pt = placement.eye.add(fwd.scale(probe_d / fwd_len));
                     let probe_geo = ecef_to_geodetic(probe_pt);
-                    terrain_h = terrain_h.max(ground_sampler(probe_geo.lat_deg, probe_geo.lon_deg).max(0.0));
+                    terrain_h = terrain_h
+                        .max(ground_sampler(probe_geo.lat_deg, probe_geo.lon_deg).max(0.0));
                 }
             }
             let min_eye_h = terrain_h + GROUND_CLEARANCE_M;
@@ -702,7 +720,8 @@ impl EarthOrbitController {
 
     #[inline]
     fn record_drag_sample_at(&mut self, now: Instant, dx: f64, dy: f64) {
-        self.drag_samples.push_back(DragVelSample { t: now, dx, dy });
+        self.drag_samples
+            .push_back(DragVelSample { t: now, dx, dy });
         while self
             .drag_samples
             .front()
@@ -1248,7 +1267,8 @@ impl EarthOrbitController {
                 self.pan_vel_gc_deg_s = (0.0, 0.0);
             }
 
-            if !is_2d && (self.orbit_vel_deg_s.0.abs() > 1e-2 || self.orbit_vel_deg_s.1.abs() > 1e-2)
+            if !is_2d
+                && (self.orbit_vel_deg_s.0.abs() > 1e-2 || self.orbit_vel_deg_s.1.abs() > 1e-2)
             {
                 let max_t = Self::max_tilt_for_range(self.range_m);
                 self.heading_deg = normalize_deg(self.heading_deg + self.orbit_vel_deg_s.0 * dt);
@@ -1321,7 +1341,9 @@ impl EarthOrbitController {
                 changed = true;
                 motion_active = true;
             }
-            if self.range_m >= FULL_3D_PITCH_CUTOFF_M && !matches!(self.drag_action, Some(DragAction::OrbitTilt)) {
+            if self.range_m >= FULL_3D_PITCH_CUTOFF_M
+                && !matches!(self.drag_action, Some(DragAction::OrbitTilt))
+            {
                 let dh = shortest_angle_delta_deg(self.heading_deg, 0.0);
                 if dh.abs() > 0.05 {
                     self.orbit_vel_deg_s.0 = 0.0;
@@ -1451,8 +1473,14 @@ impl EarthOrbitController {
         self.range_m = new_range;
         let (cam_after, up_after_opt) = self.raw_camera_and_up(false, self.focus_ground_m);
         let up_after_v = up_after_opt.map(|u| DVec3::new(u[0], u[1], u[2]));
-        let (o_after, d_after) =
-            screen_to_ray_with_up(cx, cy, self.viewport_w, self.viewport_h, &cam_after, up_after_v);
+        let (o_after, d_after) = screen_to_ray_with_up(
+            cx,
+            cy,
+            self.viewport_w,
+            self.viewport_h,
+            &cam_after,
+            up_after_v,
+        );
         let Some(hit_after) = raycast_ellipsoid(o_after, d_after) else {
             self.range_m = old_range;
             return;
@@ -1622,12 +1650,18 @@ mod tests {
         assert!(ctrl.handle_mouse_down(1, 720.0, 450.0));
         assert!(ctrl.handle_mouse_move(720.0, 350.0));
         assert!(ctrl.handle_mouse_up(1));
-        assert!(ctrl.tilt_deg > 10.0, "expected positive pitch after 2.5D middle drag");
+        assert!(
+            ctrl.tilt_deg > 10.0,
+            "expected positive pitch after 2.5D middle drag"
+        );
 
         // Double middle-click at the same position resets pitch to 0.0.
         assert!(ctrl.handle_mouse_down(1, 720.0, 350.0));
         assert!(ctrl.handle_mouse_up(1));
-        assert!(ctrl.tilt_deg > 10.0, "single middle click must not reset pitch yet");
+        assert!(
+            ctrl.tilt_deg > 10.0,
+            "single middle click must not reset pitch yet"
+        );
 
         assert!(ctrl.handle_mouse_down(1, 722.0, 351.0));
         let _ = ctrl.handle_mouse_up(1);
@@ -1893,7 +1927,9 @@ mod tests {
         ctrl.fly_to(0.0, 180.0, Some(90.0));
         for _ in 0..90 {
             ctrl.step_damping(1.0 / 60.0, false, |_, _| 0.0);
-            assert!(ctrl.lat_deg.is_finite() && ctrl.lon_deg.is_finite() && ctrl.range_m.is_finite());
+            assert!(
+                ctrl.lat_deg.is_finite() && ctrl.lon_deg.is_finite() && ctrl.range_m.is_finite()
+            );
         }
         assert!(ctrl.is_flying());
         // Manual mouse press cancels fly_to immediately so user retains instant control.
@@ -2145,9 +2181,18 @@ mod tests {
                     1.0f32,
                 ];
                 let vp = u.view_proj_rte;
-                let cx = vp[0][0] * rel_f32[0] + vp[1][0] * rel_f32[1] + vp[2][0] * rel_f32[2] + vp[3][0];
-                let cy = vp[0][1] * rel_f32[0] + vp[1][1] * rel_f32[1] + vp[2][1] * rel_f32[2] + vp[3][1];
-                let cw = vp[0][3] * rel_f32[0] + vp[1][3] * rel_f32[1] + vp[2][3] * rel_f32[2] + vp[3][3];
+                let cx = vp[0][0] * rel_f32[0]
+                    + vp[1][0] * rel_f32[1]
+                    + vp[2][0] * rel_f32[2]
+                    + vp[3][0];
+                let cy = vp[0][1] * rel_f32[0]
+                    + vp[1][1] * rel_f32[1]
+                    + vp[2][1] * rel_f32[2]
+                    + vp[3][1];
+                let cw = vp[0][3] * rel_f32[0]
+                    + vp[1][3] * rel_f32[1]
+                    + vp[2][3] * rel_f32[2]
+                    + vp[3][3];
                 let px_err_x = (cx / cw) * (vw as f32 * 0.5);
                 let px_err_y = (cy / cw) * (vh as f32 * 0.5);
                 assert!(
@@ -2191,7 +2236,8 @@ mod tests {
                 .eye,
         );
         assert!(
-            eye_geo.height_m >= ridge_sampler(eye_geo.lat_deg, eye_geo.lon_deg) + GROUND_CLEARANCE_M - 0.5,
+            eye_geo.height_m
+                >= ridge_sampler(eye_geo.lat_deg, eye_geo.lon_deg) + GROUND_CLEARANCE_M - 0.5,
             "clamped camera must remain clear of ridge during active orbit"
         );
         assert!(

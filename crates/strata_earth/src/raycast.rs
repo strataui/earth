@@ -383,11 +383,7 @@ fn estimate_terrain_normal(
     }
 }
 
-fn ray_ellipsoid_interval(
-    ray_origin: DVec3,
-    dir: DVec3,
-    inflate_m: f64,
-) -> Option<(f64, f64)> {
+fn ray_ellipsoid_interval(ray_origin: DVec3, dir: DVec3, inflate_m: f64) -> Option<(f64, f64)> {
     let inv_a = 1.0 / (wgs84::A + inflate_m);
     let inv_b = 1.0 / (wgs84::B + inflate_m);
     let p0 = DVec3::new(
@@ -575,9 +571,21 @@ fn intersect_transformed_mesh(
     mesh: &CompiledMeshEntry,
     max_t: f64,
 ) -> Option<(f64, DVec3)> {
-    let c0 = DVec3::new(tf.model_cols[0][0], tf.model_cols[0][1], tf.model_cols[0][2]);
-    let c1 = DVec3::new(tf.model_cols[1][0], tf.model_cols[1][1], tf.model_cols[1][2]);
-    let c2 = DVec3::new(tf.model_cols[2][0], tf.model_cols[2][1], tf.model_cols[2][2]);
+    let c0 = DVec3::new(
+        tf.model_cols[0][0],
+        tf.model_cols[0][1],
+        tf.model_cols[0][2],
+    );
+    let c1 = DVec3::new(
+        tf.model_cols[1][0],
+        tf.model_cols[1][1],
+        tf.model_cols[1][2],
+    );
+    let c2 = DVec3::new(
+        tf.model_cols[2][0],
+        tf.model_cols[2][1],
+        tf.model_cols[2][2],
+    );
 
     let r0 = c1.cross(c2);
     let det = c0.dot(r0);

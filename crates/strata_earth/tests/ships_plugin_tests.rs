@@ -10,7 +10,8 @@ use strata_earth::{
 };
 
 fn workspace_example_ships_dir() -> Option<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/earth_preview/assets/ships");
+    let dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/earth_preview/assets/ships");
     if dir.join("high").is_dir() && dir.join("low").is_dir() {
         Some(dir)
     } else {
@@ -206,7 +207,13 @@ fn all_example_ship_glbs_high_and_low_parse_cleanly_with_textures() {
         return;
     };
 
-    for name in ["sailboat", "yacht", "yacht_i", "cargo_ship", "container_ship"] {
+    for name in [
+        "sailboat",
+        "yacht",
+        "yacht_i",
+        "cargo_ship",
+        "container_ship",
+    ] {
         let high_bytes = std::fs::read(dir.join("high").join(format!("{name}.glb")))
             .unwrap_or_else(|e| panic!("missing high/{name}.glb: {e}"));
         let low_bytes = std::fs::read(dir.join("low").join(format!("{name}.glb")))
@@ -222,7 +229,10 @@ fn all_example_ship_glbs_high_and_low_parse_cleanly_with_textures() {
         for (tier, bytes) in [("high", &high_bytes), ("low", &low_bytes)] {
             let mesh = parse_glb_mesh(bytes)
                 .unwrap_or_else(|e| panic!("parse_glb_mesh failed for {tier}/{name}.glb: {e}"));
-            assert!(!mesh.positions.is_empty(), "{tier}/{name}.glb empty positions");
+            assert!(
+                !mesh.positions.is_empty(),
+                "{tier}/{name}.glb empty positions"
+            );
             assert!(!mesh.indices.is_empty(), "{tier}/{name}.glb empty indices");
             assert_eq!(mesh.positions.len(), mesh.normals.len());
             assert_eq!(mesh.positions.len(), mesh.uvs.len());
@@ -246,8 +256,9 @@ fn all_example_ship_glbs_high_and_low_parse_cleanly_with_textures() {
                 );
             }
 
-            let submeshes = parse_glb_submeshes(bytes)
-                .unwrap_or_else(|e| panic!("parse_glb_submeshes failed for {tier}/{name}.glb: {e}"));
+            let submeshes = parse_glb_submeshes(bytes).unwrap_or_else(|e| {
+                panic!("parse_glb_submeshes failed for {tier}/{name}.glb: {e}")
+            });
             assert!(
                 !submeshes.is_empty(),
                 "{tier}/{name}.glb expected >= 1 submesh"
@@ -318,11 +329,15 @@ fn ships_plugin_deterministic_zoom_cycle_land_clearance_and_slow_motion() {
         "expected ships to spawn over open coastal ocean"
     );
     assert!(
-        snap_t100.iter().any(|s| s.sea_class == ShipSeaClass::Coastal),
+        snap_t100
+            .iter()
+            .any(|s| s.sea_class == ShipSeaClass::Coastal),
         "expected coastal craft (sailboat/yacht) to spawn"
     );
     assert!(
-        snap_t100.iter().any(|s| s.sea_class == ShipSeaClass::OpenSea),
+        snap_t100
+            .iter()
+            .any(|s| s.sea_class == ShipSeaClass::OpenSea),
         "expected open-sea ships (cargo/container) to spawn in wide open ocean"
     );
     for ship in &snap_t100 {
@@ -509,13 +524,8 @@ fn ships_plugin_live_quality_switch_preserves_determinism_and_swaps_meshes() {
 fn open_sea_ships_never_spawn_in_inland_waters() {
     // Deep inland Kansas with a synthetic local water body (simulating a lake/reservoir).
     let inland = Geodetic::new(39.0, -98.0, 0.0);
-    let field = SurfaceDistanceField::from_water_mask(
-        inland,
-        6_000.0,
-        64,
-        64,
-        &vec![1.0f32; 64 * 64],
-    );
+    let field =
+        SurfaceDistanceField::from_water_mask(inland, 6_000.0, 64, 64, &vec![1.0f32; 64 * 64]);
     let mut world = EarthWorld::new();
     let mut plugin = ShipsPlugin::new(
         load_test_ship_models(),
@@ -554,10 +564,7 @@ fn open_sea_ships_never_spawn_in_inland_waters() {
 fn viewport_auto_activates_surface_field_for_ships_plugin_and_cleans_up_on_disable() {
     let focus = offset_geodetic_enu_m(Geodetic::new(37.795, -122.585, 0.0), 0.0, 0.0, 0.0);
     let input = make_input_at(focus, 4_000.0);
-    let mut vp = EarthViewport::new(
-        &input,
-        Box::new(EarthDefaultTileSource::offline_basemap()),
-    );
+    let mut vp = EarthViewport::new(&input, Box::new(EarthDefaultTileSource::offline_basemap()));
     assert!(
         !vp.surface_distance_field_enabled(),
         "SDF should start off by default before ShipsPlugin is registered"
@@ -701,13 +708,8 @@ fn three_tier_lod_routes_far_ships_to_2d_impostors_and_anchors_around_camera_eye
     use strata_earth::{EarthCamera, EarthInput, EarthWorld, ObjectAnchor, SurfaceMode};
 
     let center = Geodetic::new(37.72, -122.72, 0.0);
-    let field = SurfaceDistanceField::from_water_mask(
-        center,
-        8_000.0,
-        128,
-        128,
-        &vec![1.0f32; 128 * 128],
-    );
+    let field =
+        SurfaceDistanceField::from_water_mask(center, 8_000.0, 128, 128, &vec![1.0f32; 128 * 128]);
     let mut world = EarthWorld::new();
     let cfg = ShipsConfig {
         coastal_spawn_probability: 0.85,

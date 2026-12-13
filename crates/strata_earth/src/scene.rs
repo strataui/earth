@@ -485,6 +485,12 @@ pub struct EarthInput {
     /// Opt-in synchronous Frame-0 root-tile and procedural skybox bootstrap when constructing
     /// an [`EarthViewport`] (`false` by default so async worker behavior stays unchanged unless enabled).
     pub frame_zero_bootstrap: bool,
+    /// Smooth GPU parent-to-child tile texture crossfade when higher-resolution imagery arrives
+    /// (`true` by default; set to `false` for instantaneous tile swaps).
+    pub tile_crossfade_enabled: bool,
+    /// Duration in milliseconds of the GPU parent-to-child tile crossfade (`280` ms by default,
+    /// clamped to `30..=2000` ms when active).
+    pub tile_crossfade_ms: u32,
 }
 
 /// Opt-in configuration for progressive high-resolution tile refinement while the camera is idle.
@@ -696,6 +702,8 @@ impl Default for EarthInput {
             ocean_waves: OceanWavesConfig::default(),
             idle_high_res: IdleHighResConfig::default(),
             frame_zero_bootstrap: false,
+            tile_crossfade_enabled: true,
+            tile_crossfade_ms: 280,
         }
     }
 }
@@ -716,6 +724,18 @@ impl EarthInput {
     /// on [`EarthViewport`] construction.
     pub fn with_frame_zero_bootstrap(mut self, enabled: bool) -> Self {
         self.frame_zero_bootstrap = enabled;
+        self
+    }
+
+    /// Enables or disables smooth GPU parent-to-child tile texture crossfade (`true` by default).
+    pub fn with_tile_crossfade(mut self, enabled: bool) -> Self {
+        self.tile_crossfade_enabled = enabled;
+        self
+    }
+
+    /// Sets the GPU parent-to-child tile texture crossfade duration in milliseconds (`280` ms by default).
+    pub fn with_tile_crossfade_ms(mut self, duration_ms: u32) -> Self {
+        self.tile_crossfade_ms = duration_ms;
         self
     }
 
@@ -1676,28 +1696,28 @@ impl EarthScene {
         let low_state = input.low_level_state();
         let flat_q = (low_state.local_25d_blend * 1024.0).round() as u32;
         let morph_q = (low_state.map_2d_morph * 1024.0).round() as u32;
-        let (focus_lat_q, focus_lon_q) = if crate::geodesy::is_canonical_2d_morph(low_state.map_2d_morph as f64)
-            && (low_state.local_25d_blend.max(low_state.map_2d_morph) as f64)
-                >= crate::geodesy::CANONICAL_2D_MORPH_THRESHOLD
-        {
-            (0, 0)
-        } else if flat_q > 0 {
-            (
-                (input.camera.focus.lat_deg * 1e5).round() as i64,
-                (input.camera.focus.lon_deg * 1e5).round() as i64,
-            )
-        } else {
-            (0, 0)
-        };
+        let (focus_lat_q, focus_lon_q) =
+            if crate::geodesy::is_canonical_2d_morph(low_state.map_2d_morph as f64)
+                && (low_state.local_25d_blend.max(low_state.map_2d_morph) as f64)
+                    >= crate::geodesy::CANONICAL_2D_MORPH_THRESHOLD
+            {
+                (0, 0)
+            } else if flat_q > 0 {
+                (
+                    (input.camera.focus.lat_deg * 1e5).round() as i64,
+                    (input.camera.focus.lon_deg * 1e5).round() as i64,
+                )
+            } else {
+                (0, 0)
+            };
         let world_rev = self.world.read().map(|w| w.revision()).unwrap_or(0);
         let has_world = self.world.read().map(|w| !w.is_empty()).unwrap_or(false);
         if input.layers.terrain && effective_mode == SurfaceMode::QuadtreeLod {
             let is_canon_2d = crate::geodesy::is_canonical_2d_morph(low_state.map_2d_morph as f64)
                 && (low_state.local_25d_blend.max(low_state.map_2d_morph) as f64)
                     >= crate::geodesy::CANONICAL_2D_MORPH_THRESHOLD;
-            let elev_on = input.elevation_enabled
-                && !is_canon_2d
-                && input.camera.altitude_m() <= 350_000.0;
+            let elev_on =
+                input.elevation_enabled && !is_canon_2d && input.camera.altitude_m() <= 350_000.0;
             let focus_elev = if elev_on {
                 self.retained_builder.sample_ground_elevation_m(
                     input.camera.focus.lat_deg,
@@ -1738,7 +1758,10 @@ impl EarthScene {
                     crate::geodesy::IdleLodParams::inactive(),
                     elev_on,
                     focus_elev,
-                    |k| self.retained_builder.tile_average_altitude_m(k, elev_on, src_ro),
+                    |k| {
+                        self.retained_builder
+                            .tile_average_altitude_m(k, elev_on, src_ro)
+                    },
                 )
             };
             let with_skirts = input.terrain_skirts.unwrap_or(true);

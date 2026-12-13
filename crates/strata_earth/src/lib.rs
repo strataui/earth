@@ -58,27 +58,15 @@ pub use astro::{
     unix_to_julian_date, CloudMapResolution, GlobalCloudMapStore, LocalClockTime,
     DEFAULT_CLOUD_MAP_URL,
 };
-#[cfg(feature = "ships")]
-pub use ships::{
-    ActiveShipInfo, ShipModelAsset, ShipModelQuality, ShipSeaClass, ShipsConfig, ShipsPlugin,
-};
-pub use skybox::{
-    blend_composite_cubemap, cubemap_face_dir, decode_ssky, encode_ssky_jpeg, encode_ssky_png,
-    healpix_nest_index, icrs_to_galactic, project_hips_allsky_to_cubemap,
-    project_hips_tiles_to_cubemap, vec_to_healpix_face_uv, HipsFrame, SpaceSkyboxQuality,
-    SpaceSkyboxStore, SpaceSkyboxSurvey,
-};
-pub use spatial_seed::{
-    evaluate_closed_loop_pose, evaluate_corridor_loop_pose, evaluate_linear_drift_pose,
-    evaluate_polyline_motion_pose, geo_fbm_noise, geo_gradient_noise, hash_geo_seed,
-    scatter_cell_points, scatter_points_in_bounds, scatter_points_in_radius, seed_range_f64,
-    seed_unit_f64, splitmix64, ClosedLoopMotionConfig, CorridorMotionConfig, GeoCellGrid,
-    GeoCellId, GeoPose, GeoScatterConfig, GeoScatterSample,
-};
-pub use surface_field::{SurfaceDistanceField, SurfaceProximitySample};
 pub use basemap::{
     embedded_base_tile, encode_sebm_pack, BaseWorldMapPack, EarthDefaultTileSource,
     EmbeddedBaseMapSource, MAX_EMBEDDED_BASE_LEVEL,
+};
+pub use controller::{
+    altitude_for_zoom_2d, fly_to, zoom_2d_for_altitude, EarthOrbitController,
+    DEFAULT_FLY_TO_ALTITUDE_M, DEFAULT_FOV_Y_DEG, FULL_25D_PITCH_TAPER_START_M,
+    FULL_3D_PITCH_CUTOFF_M, GLOBAL_OVERVIEW_RANGE_M, GROUND_CLEARANCE_M, LOCAL_TRANSITION_RANGE_M,
+    MAX_RANGE_M, MIN_RANGE_M,
 };
 pub use descriptor::{
     compare, replay, CameraDelta, DeltaSummary, DescriptorCamera, DescriptorCelestial,
@@ -92,8 +80,8 @@ pub use events::{
     EarthPointerEvent, EarthWheelEvent,
 };
 pub use geodesy::{
-    build_tile_local_rtc_mesh, build_tile_local_rtc_mesh_morphed, clamp_bathymetry_m, clamp_latitude,
-    compute_seamless_25d_blend, compute_tile_sse, depth_range, ecef_to_geodetic,
+    build_tile_local_rtc_mesh, build_tile_local_rtc_mesh_morphed, clamp_bathymetry_m,
+    clamp_latitude, compute_seamless_25d_blend, compute_tile_sse, depth_range, ecef_to_geodetic,
     geodetic_bearing_deg, geodetic_delta_enu_m, geodetic_distance_m, geodetic_to_ecef,
     heading_deg_from_enu, horizon_distance_m, is_canonical_2d_morph, is_tile_horizon_culled,
     is_tile_in_frustum, level_for_altitude, mercator_gy_to_lat_deg, offset_geodetic_enu_m,
@@ -150,9 +138,28 @@ pub use scene::{
     SunDirectionMode, SurfaceMode,
 };
 pub use scene::{horizontal_fov_deg, vertical_fov_deg};
+#[cfg(feature = "ships")]
+pub use ships::{
+    ActiveShipInfo, ShipModelAsset, ShipModelQuality, ShipSeaClass, ShipsConfig, ShipsPlugin,
+};
+pub use skybox::{
+    blend_composite_cubemap, cubemap_face_dir, decode_ssky, encode_ssky_jpeg, encode_ssky_png,
+    healpix_nest_index, icrs_to_galactic, project_hips_allsky_to_cubemap,
+    project_hips_tiles_to_cubemap, vec_to_healpix_face_uv, HipsFrame, SpaceSkyboxQuality,
+    SpaceSkyboxStore, SpaceSkyboxSurvey,
+};
+pub use spatial_seed::{
+    evaluate_closed_loop_pose, evaluate_corridor_loop_pose, evaluate_linear_drift_pose,
+    evaluate_polyline_motion_pose, geo_fbm_noise, geo_gradient_noise, hash_geo_seed,
+    scatter_cell_points, scatter_points_in_bounds, scatter_points_in_radius, seed_range_f64,
+    seed_unit_f64, splitmix64, ClosedLoopMotionConfig, CorridorMotionConfig, GeoCellGrid,
+    GeoCellId, GeoPose, GeoScatterConfig, GeoScatterSample,
+};
+pub use strata_style::types::Color;
+pub use surface_field::{SurfaceDistanceField, SurfaceProximitySample};
 pub use tiles::{
-    decode_png_to_rgba, decode_terrain_rgb, decode_terrarium, format_slippy_url, format_tile_url,
-    is_unavailable_placeholder_tile, stitch_elevation_with_neighbors,
+    decode_png_to_rgba, decode_terrain_rgb, decode_terrarium, fetch_kind_weight, format_slippy_url,
+    format_tile_url, is_unavailable_placeholder_tile, stitch_elevation_with_neighbors,
     synthesize_elevation_from_neighbors, tile_key_to_quadkey, tile_sampler, CompletedTileFetch,
     DirectoryTileSource, ElevationEncoding, HttpTransport, InFlightTileFetch, LruTileCache,
     LruTileCacheSource, MemoryTileSource, MockHttpTransport, NeighborElevationEdges,
@@ -160,18 +167,12 @@ pub use tiles::{
     TileElevation, TileElevationPreset, TileError, TileFetchDebugSnapshot, TileFetchKind,
     TileFetchMonitor, TileFetchOutcome, TileImage, TileProviderConfig, TileProviderPreset,
     TileRegistry, TileSource, TileWorkerLane, DEFAULT_MAX_CACHE_BYTES, ELEVATION_LANE_WORKERS,
-    FETCH_WORKER_COUNT, IMAGERY_LANE_WORKERS, fetch_kind_weight,
+    FETCH_WORKER_COUNT, IMAGERY_LANE_WORKERS,
 };
 pub use weather_api::{
     parse_open_meteo_weather_json, BaseWeatherConfig, FnWeatherProvider, OpenMeteoWeatherProvider,
     OpenMeteoWeatherReport, StaticWeatherProvider, WeatherProvider, WeatherQuery, WeatherSnapshot,
     WindVector,
-};
-pub use controller::{
-    altitude_for_zoom_2d, fly_to, zoom_2d_for_altitude, EarthOrbitController,
-    DEFAULT_FLY_TO_ALTITUDE_M, DEFAULT_FOV_Y_DEG, FULL_25D_PITCH_TAPER_START_M,
-    FULL_3D_PITCH_CUTOFF_M, GLOBAL_OVERVIEW_RANGE_M, GROUND_CLEARANCE_M, LOCAL_TRANSITION_RANGE_M,
-    MAX_RANGE_M, MIN_RANGE_M,
 };
 #[cfg(feature = "widget")]
 pub use widget::{
@@ -181,7 +182,6 @@ pub use worker::{
     EarthFetchDebugSnapshot, EarthTileWorker, EarthViewport, EarthViewportStats,
     RetainedBuildStats, RetainedTerrainBuilder, TerrainBuildDebugSummary,
 };
-pub use strata_style::types::Color;
 pub use world::{
     normalize_local_quat, quat_to_local_basis_enu, EarthGeometry, EarthMaterial, EarthMeshId,
     EarthObject, EarthObjectId, EarthVertex, EarthWorld, GeoOrientation, ObjectAnchor,

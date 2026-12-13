@@ -15,8 +15,8 @@ use strata::FrameOutcome;
 
 use crate::controller::EarthOrbitController;
 use crate::events::{
-    parse_dom_key_to_keycode, EarthCameraState, EarthControlsConfig, EarthKeyEvent,
-    EarthModifiers, EarthMouseButton, EarthPointerEvent, EarthWheelEvent,
+    parse_dom_key_to_keycode, EarthCameraState, EarthControlsConfig, EarthKeyEvent, EarthModifiers,
+    EarthMouseButton, EarthPointerEvent, EarthWheelEvent,
 };
 use crate::labels::{
     builtin_world_labels, project_earth_labels, EarthLabelIcon, EarthLabelKind, EarthMapLabel,
@@ -238,9 +238,9 @@ impl EarthViewState {
         let is_2d = self.viewport.view_mode() == EarthViewMode::Mode2D;
         let vw = self.orbit.viewport_w;
         let vh = self.orbit.viewport_h;
-        let (cam, up_opt) = self
-            .orbit
-            .to_camera_and_up_clamped(is_2d, |lat, lon| self.viewport.sample_ground_elevation_m(lat, lon));
+        let (cam, up_opt) = self.orbit.to_camera_and_up_clamped(is_2d, |lat, lon| {
+            self.viewport.sample_ground_elevation_m(lat, lon)
+        });
         self.viewport.set_camera_input_only(&cam, up_opt, vw, vh);
     }
 
@@ -250,9 +250,9 @@ impl EarthViewState {
         let is_2d = self.viewport.view_mode() == EarthViewMode::Mode2D;
         let vw = self.orbit.viewport_w;
         let vh = self.orbit.viewport_h;
-        let (cam, up_opt) = self
-            .orbit
-            .to_camera_and_up_clamped(is_2d, |lat, lon| self.viewport.sample_ground_elevation_m(lat, lon));
+        let (cam, up_opt) = self.orbit.to_camera_and_up_clamped(is_2d, |lat, lon| {
+            self.viewport.sample_ground_elevation_m(lat, lon)
+        });
         self.viewport.update_camera_with_up(&cam, up_opt, vw, vh);
     }
 
@@ -406,7 +406,8 @@ impl EarthViewState {
             if nearby_slice.is_empty() {
                 project_earth_labels(inp, &self.builtin_labels, 36)
             } else {
-                let mut combined = Vec::with_capacity(self.builtin_labels.len() + nearby_slice.len());
+                let mut combined =
+                    Vec::with_capacity(self.builtin_labels.len() + nearby_slice.len());
                 combined.extend_from_slice(&self.builtin_labels);
                 combined.extend_from_slice(nearby_slice);
                 project_earth_labels(inp, &combined, 38)
@@ -526,11 +527,10 @@ impl EarthViewState {
 
         let is_2d = self.viewport.view_mode() == EarthViewMode::Mode2D;
         let vp_ref = &self.viewport;
-        let (orbit_dirty, orbit_motion_active) = self.orbit.step_damping_detailed(
-            dt_s,
-            is_2d,
-            |lat, lon| vp_ref.sample_ground_elevation_m(lat, lon),
-        );
+        let (orbit_dirty, orbit_motion_active) =
+            self.orbit.step_damping_detailed(dt_s, is_2d, |lat, lon| {
+                vp_ref.sample_ground_elevation_m(lat, lon)
+            });
 
         let user_camera_moving =
             host_loc_dirty || self.camera_sync_pending || orbit_motion_active || trans_dirty;
@@ -1338,6 +1338,42 @@ impl EarthView {
         self.state.borrow().viewport.is_idle_high_res_active()
     }
 
+    /// Builder-style toggle enabling or disabling smooth GPU parent-to-child tile imagery crossfade (`true` by default).
+    pub fn with_tile_crossfade(self, enabled: bool) -> Self {
+        self.set_tile_crossfade_enabled(enabled);
+        self
+    }
+
+    /// Builder-style duration (milliseconds) for GPU parent-to-child tile imagery crossfade (`280` ms by default).
+    pub fn with_tile_crossfade_ms(self, duration_ms: u32) -> Self {
+        self.set_tile_crossfade_ms(duration_ms);
+        self
+    }
+
+    /// Returns whether GPU parent-to-child tile imagery crossfade is enabled (`true` by default).
+    pub fn tile_crossfade_enabled(&self) -> bool {
+        self.state.borrow().viewport.tile_crossfade_enabled()
+    }
+
+    /// Enables or disables smooth GPU parent-to-child tile imagery crossfade at runtime.
+    pub fn set_tile_crossfade_enabled(&self, enabled: bool) {
+        let mut st = self.state.borrow_mut();
+        st.viewport.set_tile_crossfade_enabled(enabled);
+        st.notify_ui_changed();
+    }
+
+    /// Returns the configured GPU tile imagery crossfade duration in milliseconds (`280` ms by default).
+    pub fn tile_crossfade_ms(&self) -> u32 {
+        self.state.borrow().viewport.tile_crossfade_ms()
+    }
+
+    /// Updates the GPU tile imagery crossfade duration in milliseconds (`30..=2000` ms when active).
+    pub fn set_tile_crossfade_ms(&self, duration_ms: u32) {
+        let mut st = self.state.borrow_mut();
+        st.viewport.set_tile_crossfade_ms(duration_ms);
+        st.notify_ui_changed();
+    }
+
     /// Builder-style helper applying a unified [`crate::scene::EarthRenderQuality`] profile.
     pub fn with_render_quality(self, quality: crate::scene::EarthRenderQuality) -> Self {
         self.set_render_quality(quality);
@@ -1702,64 +1738,63 @@ impl EarthView {
         dom_mods: EarthModifiers,
     ) {
         let now = Instant::now();
-        let (vw, vh, dx, dy, mods, is_clean_click, is_double_click, dbl_zoom_enabled, cam_changed) =
-            {
-                let mut st = self.state.borrow_mut();
-                let (dx, dy) = st
-                    .last_cursor_px
-                    .map(|(lx, ly)| (x - lx, y - ly))
-                    .unwrap_or((0.0, 0.0));
-                st.last_cursor_px = Some((x, y));
-                let mods = st.live_modifiers.merge(dom_mods);
+        let (vw, vh, dx, dy, mods, is_clean_click, is_double_click, dbl_zoom_enabled, cam_changed) = {
+            let mut st = self.state.borrow_mut();
+            let (dx, dy) = st
+                .last_cursor_px
+                .map(|(lx, ly)| (x - lx, y - ly))
+                .unwrap_or((0.0, 0.0));
+            st.last_cursor_px = Some((x, y));
+            let mods = st.live_modifiers.merge(dom_mods);
 
-                let btn_idx = button.controller_button_index();
-                let cam_changed = if st.orbit.handle_mouse_up(btn_idx) {
-                    st.sync_camera();
-                    true
-                } else {
-                    false
-                };
-                if st.is_grabbing.untracked_get() {
-                    st.is_grabbing.set(false);
+            let btn_idx = button.controller_button_index();
+            let cam_changed = if st.orbit.handle_mouse_up(btn_idx) {
+                st.sync_camera();
+                true
+            } else {
+                false
+            };
+            if st.is_grabbing.untracked_get() {
+                st.is_grabbing.set(false);
+            }
+
+            let mut clean_click = false;
+            if let Some(cand) = st.press_candidate.take() {
+                let end_dist = (x - cand.start_x).hypot(y - cand.start_y);
+                let travel = cand.max_travel_px.max(end_dist);
+                if cand.button == button && travel <= CLICK_MAX_TRAVEL_PX {
+                    clean_click = true;
                 }
+            }
 
-                let mut clean_click = false;
-                if let Some(cand) = st.press_candidate.take() {
-                    let end_dist = (x - cand.start_x).hypot(y - cand.start_y);
-                    let travel = cand.max_travel_px.max(end_dist);
-                    if cand.button == button && travel <= CLICK_MAX_TRAVEL_PX {
-                        clean_click = true;
-                    }
-                }
-
-                let mut dbl_click = false;
-                if clean_click && button == EarthMouseButton::Left {
-                    if let Some((prev_t, px, py)) = st.last_left_click {
-                        if now.duration_since(prev_t) <= Duration::from_millis(350)
-                            && (x - px).hypot(y - py) <= 12.0
-                        {
-                            dbl_click = true;
-                            st.last_left_click = None;
-                        } else {
-                            st.last_left_click = Some((now, x, y));
-                        }
+            let mut dbl_click = false;
+            if clean_click && button == EarthMouseButton::Left {
+                if let Some((prev_t, px, py)) = st.last_left_click {
+                    if now.duration_since(prev_t) <= Duration::from_millis(350)
+                        && (x - px).hypot(y - py) <= 12.0
+                    {
+                        dbl_click = true;
+                        st.last_left_click = None;
                     } else {
                         st.last_left_click = Some((now, x, y));
                     }
+                } else {
+                    st.last_left_click = Some((now, x, y));
                 }
+            }
 
-                (
-                    st.orbit.viewport_w,
-                    st.orbit.viewport_h,
-                    dx,
-                    dy,
-                    mods,
-                    clean_click,
-                    dbl_click,
-                    st.controls.double_click_zoom_enabled && st.controls.zoom_enabled,
-                    cam_changed,
-                )
-            };
+            (
+                st.orbit.viewport_w,
+                st.orbit.viewport_h,
+                dx,
+                dy,
+                mods,
+                clean_click,
+                dbl_click,
+                st.controls.double_click_zoom_enabled && st.controls.zoom_enabled,
+                cam_changed,
+            )
+        };
 
         if cam_changed {
             self.emit_camera_change_if_needed();
@@ -2164,8 +2199,7 @@ mod tests {
     use super::*;
     use crate::tiles::MemoryTileSource;
     use strata::platform::{
-        MouseButton, PlatformEvent, SoftwareSurfacePresenter, SwapchainCompositor,
-        SwapchainFormat,
+        MouseButton, PlatformEvent, SoftwareSurfacePresenter, SwapchainCompositor, SwapchainFormat,
     };
     use strata::runtime::platforms::dispatch_native_platform_event;
 
@@ -2231,8 +2265,7 @@ mod tests {
         let mut runtime = AppRuntime::new(build_root(), 1280.0, 800.0, 1.0);
         runtime.tick_frame();
         let mut compositor = SwapchainCompositor::new(1280, 800, 1.0);
-        let mut presenter =
-            SoftwareSurfacePresenter::new(1280, 800, SwapchainFormat::Bgra8Unorm);
+        let mut presenter = SoftwareSurfacePresenter::new(1280, 800, SwapchainFormat::Bgra8Unorm);
         let mut no_global_hook = |_: &PlatformEvent, _: &mut AppRuntime| false;
 
         // Moving inside embedded 640x400 subrect (at x=300..940, y=120..520) yields Grab cursor.
@@ -2373,7 +2406,10 @@ mod tests {
             &mut no_global_hook,
         );
         let r1 = earth.with_state(|st| st.orbit.target_range_m);
-        assert!(r1 < r0, "wheel up inside EarthView must zoom closer ({r1} < {r0})");
+        assert!(
+            r1 < r0,
+            "wheel up inside EarthView must zoom closer ({r1} < {r0})"
+        );
     }
 
     #[test]
@@ -2396,14 +2432,18 @@ mod tests {
         // Initial mount fires Canvas3D onresize with (1200, 750) automatically.
         let (init_w, init_h, init_vp_w, init_vp_h) = earth.with_state(|st| {
             let vp = st.viewport.input().viewport;
-            (st.orbit.viewport_w, st.orbit.viewport_h, vp.width, vp.height)
+            (
+                st.orbit.viewport_w,
+                st.orbit.viewport_h,
+                vp.width,
+                vp.height,
+            )
         });
         assert!((init_w - 1200.0).abs() < 0.5 && (init_h - 750.0).abs() < 0.5);
         assert!((init_vp_w - 1200.0).abs() < 0.5 && (init_vp_h - 750.0).abs() < 0.5);
 
         let mut compositor = SwapchainCompositor::new(1200, 750, 1.0);
-        let mut presenter =
-            SoftwareSurfacePresenter::new(1200, 750, SwapchainFormat::Bgra8Unorm);
+        let mut presenter = SoftwareSurfacePresenter::new(1200, 750, SwapchainFormat::Bgra8Unorm);
         let mut no_global_hook = |_: &PlatformEvent, _: &mut AppRuntime| false;
 
         // Resize window to 1600x920 with zero mouse events: Canvas3D onresize must fire
@@ -2418,12 +2458,20 @@ mod tests {
             &mut presenter,
             &mut no_global_hook,
         );
-        assert!(needs_rebuild, "Canvas3D onresize must request view rebuild on window resize");
+        assert!(
+            needs_rebuild,
+            "Canvas3D onresize must request view rebuild on window resize"
+        );
         assert!(needs_redraw, "WindowResized must request immediate redraw");
 
         let (new_w, new_h, new_vp_w, new_vp_h) = earth.with_state(|st| {
             let vp = st.viewport.input().viewport;
-            (st.orbit.viewport_w, st.orbit.viewport_h, vp.width, vp.height)
+            (
+                st.orbit.viewport_w,
+                st.orbit.viewport_h,
+                vp.width,
+                vp.height,
+            )
         });
         assert!((new_w - 1600.0).abs() < 0.5 && (new_h - 920.0).abs() < 0.5);
         assert!((new_vp_w - 1600.0).abs() < 0.5 && (new_vp_h - 920.0).abs() < 0.5);
@@ -2562,7 +2610,9 @@ mod tests {
                 st.compute_projected_labels()
                     .into_iter()
                     .find(|l| l.text == tracked_text)
-                    .expect("tracked label should remain deterministically visible across small orbit")
+                    .expect(
+                        "tracked label should remain deterministically visible across small orbit",
+                    )
                     .screen_x
             });
             xs.push(x);
@@ -2646,7 +2696,9 @@ mod tests {
                                         "label {:?} rendered with black fragment color {c:?}",
                                         lbl.text
                                     );
-                                    if lbl.alpha > 0.5 && lbl.icon != crate::labels::EarthLabelIcon::HighwayShield {
+                                    if lbl.alpha > 0.5
+                                        && lbl.icon != crate::labels::EarthLabelIcon::HighwayShield
+                                    {
                                         assert!(
                                             c.a >= 100,
                                             "bright label {:?} (alpha={:.2}) stuck at faint alpha {c:?}",
@@ -2698,7 +2750,8 @@ mod tests {
         assert_eq!(earth.step_frame(1.0 / 60.0), FrameOutcome::Unchanged);
 
         earth.with_state(|st| {
-            st.tile_ready.store(true, std::sync::atomic::Ordering::Release);
+            st.tile_ready
+                .store(true, std::sync::atomic::Ordering::Release);
         });
         assert_eq!(
             earth.step_frame(1.0 / 60.0),

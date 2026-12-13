@@ -312,10 +312,7 @@ impl NeighborElevationEdges {
     /// Returns `true` when at least one cardinal edge (`west`, `east`, `north`, or `south`) is present.
     #[inline]
     pub fn has_any_edge(&self) -> bool {
-        self.west.is_some()
-            || self.east.is_some()
-            || self.north.is_some()
-            || self.south.is_some()
+        self.west.is_some() || self.east.is_some() || self.north.is_some() || self.south.is_some()
     }
 }
 
@@ -331,12 +328,7 @@ fn lerp_edge_samples(a: f32, b: f32, n: usize) -> Vec<f32> {
 }
 
 #[inline]
-fn extrude_edge_samples(
-    opp: &[f32],
-    c0: f32,
-    c1: f32,
-    blend_shape: f32,
-) -> Vec<f32> {
+fn extrude_edge_samples(opp: &[f32], c0: f32, c1: f32, blend_shape: f32) -> Vec<f32> {
     let n = opp.len();
     let denom = (n.saturating_sub(1)).max(1) as f32;
     let d0 = c0 - opp[0];
@@ -392,7 +384,10 @@ pub fn synthesize_elevation_from_neighbors(
             accum(h);
         }
     }
-    for h in [edges.nw, edges.ne, edges.sw, edges.se].into_iter().flatten() {
+    for h in [edges.nw, edges.ne, edges.sw, edges.se]
+        .into_iter()
+        .flatten()
+    {
         accum(h);
     }
     if cnt == 0 {
@@ -573,12 +568,12 @@ pub fn stitch_elevation_with_neighbors(
         };
     }
 
-    let dw_opt: Option<Vec<f32>> = valid_edge_slice(&edges.west, n)
-        .map(|w| (0..n).map(|r| w[r] - base_h[r * n]).collect());
+    let dw_opt: Option<Vec<f32>> =
+        valid_edge_slice(&edges.west, n).map(|w| (0..n).map(|r| w[r] - base_h[r * n]).collect());
     let de_opt: Option<Vec<f32>> = valid_edge_slice(&edges.east, n)
         .map(|e| (0..n).map(|r| e[r] - base_h[r * n + (n - 1)]).collect());
-    let dn_opt: Option<Vec<f32>> = valid_edge_slice(&edges.north, n)
-        .map(|ne| (0..n).map(|c| ne[c] - base_h[c]).collect());
+    let dn_opt: Option<Vec<f32>> =
+        valid_edge_slice(&edges.north, n).map(|ne| (0..n).map(|c| ne[c] - base_h[c]).collect());
     let ds_opt: Option<Vec<f32>> = valid_edge_slice(&edges.south, n)
         .map(|se| (0..n).map(|c| se[c] - base_h[(n - 1) * n + c]).collect());
 
@@ -590,10 +585,7 @@ pub fn stitch_elevation_with_neighbors(
             (None, None) => 0.0,
         }
     };
-    let rc00 = avg_res(
-        dw_opt.as_ref().map(|v| v[0]),
-        dn_opt.as_ref().map(|v| v[0]),
-    );
+    let rc00 = avg_res(dw_opt.as_ref().map(|v| v[0]), dn_opt.as_ref().map(|v| v[0]));
     let rc10 = avg_res(
         de_opt.as_ref().map(|v| v[0]),
         dn_opt.as_ref().map(|v| v[n - 1]),
@@ -621,11 +613,8 @@ pub fn stitch_elevation_with_neighbors(
                 + u * (1.0 - v) * rc10
                 + (1.0 - u) * v * rc01
                 + u * v * rc11;
-            let residual = (1.0 - u) * dw[row]
-                + u * de[row]
-                + (1.0 - v) * dn[col]
-                + v * ds[col]
-                - bilerp;
+            let residual =
+                (1.0 - u) * dw[row] + u * de[row] + (1.0 - v) * dn[col] + v * ds[col] - bilerp;
             heights_m.push(base_h[row * n + col] + residual);
         }
     }
@@ -1664,6 +1653,14 @@ pub fn tile_key_to_quadkey(key: TileKey) -> String {
     qk
 }
 
+#[inline]
+pub(crate) fn template_requires_api_key(template: &str) -> bool {
+    template.contains("{api_key}")
+        || template.contains("{apikey}")
+        || template.contains("{access_token}")
+        || template.contains("{token}")
+}
+
 /// Formats a Slippy Map XYZ, TMS (`{-y}`), WMTS, QuadKey (`{quadkey}`), or API-key template URL.
 ///
 /// Supported tokens:
@@ -2092,7 +2089,9 @@ impl HttpTransport for StandardHttpTransport {
             resp.into_reader()
                 .take(32 * 1024 * 1024)
                 .read_to_end(&mut bytes)
-                .map_err(|e| TileError::Transport(format!("HTTP read body failed for {url}: {e}")))?;
+                .map_err(|e| {
+                    TileError::Transport(format!("HTTP read body failed for {url}: {e}"))
+                })?;
             Ok(bytes)
         }
         #[cfg(not(feature = "network"))]
@@ -2269,10 +2268,14 @@ pub enum TileProviderPreset {
     GoogleRoadmap,
     /// Microsoft Bing Aerial Maps via `{quadkey}` (`z=0..=19`).
     BingAerial,
+    /// EOX Sentinel-2 Cloudless 2024 single-sensor satellite mosaic (`z=0..=14`, keyless, CC-BY 4.0).
+    EoxSentinel2Cloudless,
     /// Mapbox Satellite imagery (requires `api_key`, `z=0..=19`).
     MapboxSatellite,
     /// Mapbox Streets raster tiles (requires `api_key`, `z=0..=19`).
     MapboxStreets,
+    /// MapTiler Satellite v2 color-balanced mosaic (requires `api_key`, `z=0..=19`).
+    MapTilerSatellite,
 }
 
 impl TileProviderPreset {
@@ -2290,15 +2293,17 @@ impl TileProviderPreset {
             Self::GoogleHybrid => "google_hybrid",
             Self::GoogleRoadmap => "google_roadmap",
             Self::BingAerial => "bing_aerial",
+            Self::EoxSentinel2Cloudless => "eox_sentinel2",
             Self::MapboxSatellite => "mapbox_satellite",
             Self::MapboxStreets => "mapbox_streets",
+            Self::MapTilerSatellite => "maptiler_satellite",
         }
     }
 
     /// Human-readable short display name for UI switchers.
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::ArcGisWorldImagery => "Satellite",
+            Self::ArcGisWorldImagery => "ArcGIS Sat",
             Self::ArcGisWorldTopo => "Esri Topo",
             Self::ArcGisWorldStreet => "Esri Street",
             Self::OpenStreetMap => "OSM Street",
@@ -2309,8 +2314,27 @@ impl TileProviderPreset {
             Self::GoogleHybrid => "Google Hybrid",
             Self::GoogleRoadmap => "Google Road",
             Self::BingAerial => "Bing Aerial",
+            Self::EoxSentinel2Cloudless => "Sentinel-2",
             Self::MapboxSatellite => "Mapbox Sat",
             Self::MapboxStreets => "Mapbox Road",
+            Self::MapTilerSatellite => "MapTiler Sat",
+        }
+    }
+
+    /// Returns `true` when this preset requires a user-supplied API key / access token.
+    pub const fn requires_api_key(self) -> bool {
+        matches!(
+            self,
+            Self::MapboxSatellite | Self::MapboxStreets | Self::MapTilerSatellite
+        )
+    }
+
+    /// Helpful placeholder hint for UI API key input fields.
+    pub const fn api_key_placeholder(self) -> &'static str {
+        match self {
+            Self::MapboxSatellite | Self::MapboxStreets => "Mapbox token (pk....)",
+            Self::MapTilerSatellite => "MapTiler API key",
+            _ => "API key",
         }
     }
 
@@ -2325,10 +2349,10 @@ impl TileProviderPreset {
             "arcgis_world_imagery" | "arcgis" | "satellite" | "esri_imagery" | "world_imagery" => {
                 Some(Self::ArcGisWorldImagery)
             }
-            "arcgis_world_topo" | "esri_topo" | "topo" | "world_topo" => Some(Self::ArcGisWorldTopo),
-            "arcgis_world_street" | "esri_street" | "world_street" => {
-                Some(Self::ArcGisWorldStreet)
+            "arcgis_world_topo" | "esri_topo" | "topo" | "world_topo" => {
+                Some(Self::ArcGisWorldTopo)
             }
+            "arcgis_world_street" | "esri_street" | "world_street" => Some(Self::ArcGisWorldStreet),
             "osm" | "openstreetmap" | "street" => Some(Self::OpenStreetMap),
             "opentopomap" | "otm" => Some(Self::OpenTopoMap),
             "carto_voyager" | "voyager" => Some(Self::CartoVoyager),
@@ -2337,8 +2361,12 @@ impl TileProviderPreset {
             "google_hybrid" => Some(Self::GoogleHybrid),
             "google_roadmap" | "google_road" => Some(Self::GoogleRoadmap),
             "bing_aerial" | "bing" => Some(Self::BingAerial),
+            "eox_sentinel2" | "sentinel2" | "sentinel-2" | "s2cloudless" | "eox" => {
+                Some(Self::EoxSentinel2Cloudless)
+            }
             "mapbox_satellite" | "mapbox" => Some(Self::MapboxSatellite),
             "mapbox_streets" | "mapbox_road" => Some(Self::MapboxStreets),
+            "maptiler_satellite" | "maptiler" | "maptiler_sat" => Some(Self::MapTilerSatellite),
             _ => None,
         }
     }
@@ -2347,16 +2375,38 @@ impl TileProviderPreset {
     pub const fn public_presets() -> &'static [Self] {
         &[
             Self::ArcGisWorldImagery,
+            Self::GoogleSatellite,
+            Self::GoogleHybrid,
+            Self::BingAerial,
+            Self::EoxSentinel2Cloudless,
             Self::OpenStreetMap,
             Self::ArcGisWorldTopo,
             Self::ArcGisWorldStreet,
             Self::OpenTopoMap,
             Self::CartoVoyager,
             Self::CartoDarkMatter,
+            Self::GoogleRoadmap,
+        ]
+    }
+
+    /// Ordered list of all built-in presets, including API-key providers.
+    pub const fn all_presets() -> &'static [Self] {
+        &[
+            Self::ArcGisWorldImagery,
             Self::GoogleSatellite,
             Self::GoogleHybrid,
-            Self::GoogleRoadmap,
             Self::BingAerial,
+            Self::EoxSentinel2Cloudless,
+            Self::MapboxSatellite,
+            Self::MapboxStreets,
+            Self::MapTilerSatellite,
+            Self::OpenStreetMap,
+            Self::ArcGisWorldTopo,
+            Self::ArcGisWorldStreet,
+            Self::OpenTopoMap,
+            Self::CartoVoyager,
+            Self::CartoDarkMatter,
+            Self::GoogleRoadmap,
         ]
     }
 
@@ -2465,6 +2515,12 @@ impl TileProviderConfig {
                 19,
                 Some(DEFAULT_NASA_BLACK_MARBLE_URL.to_string()),
             ),
+            TileProviderPreset::EoxSentinel2Cloudless => (
+                "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/GoogleMapsCompatible/{z}/{y}/{x}.jpg",
+                &[][..],
+                14,
+                Some(DEFAULT_NASA_BLACK_MARBLE_URL.to_string()),
+            ),
             TileProviderPreset::MapboxSatellite => (
                 "https://api.mapbox.com/v4/mapbox.satellite/{z}/{x}/{y}@2x.png?access_token={api_key}",
                 &[][..],
@@ -2476,6 +2532,12 @@ impl TileProviderConfig {
                 &[][..],
                 19,
                 None,
+            ),
+            TileProviderPreset::MapTilerSatellite => (
+                "https://api.maptiler.com/tiles/satellite-v2/{z}/{x}/{y}.jpg?key={api_key}",
+                &[][..],
+                19,
+                Some(DEFAULT_NASA_BLACK_MARBLE_URL.to_string()),
             ),
         };
         Self {
@@ -2519,8 +2581,27 @@ impl TileProviderConfig {
     }
 
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
-        self.api_key = Some(key.into());
+        let raw = key.into();
+        let trimmed = raw.trim();
+        self.api_key = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
         self
+    }
+
+    /// Returns `true` when the imagery URL template expects an API key / token placeholder.
+    pub fn requires_api_key(&self) -> bool {
+        template_requires_api_key(&self.imagery_url_template)
+    }
+
+    /// Returns `true` when a non-empty API key is configured.
+    pub fn has_api_key(&self) -> bool {
+        self.api_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|k| !k.is_empty())
     }
 
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
@@ -2931,7 +3012,10 @@ impl DynamicFetchQueue {
         (score, norm_dist)
     }
 
-    fn pick_best_matching(&self, predicate: impl Fn(TileDataKey, &FetchTask) -> bool) -> Option<(TileDataKey, f64, f64)> {
+    fn pick_best_matching(
+        &self,
+        predicate: impl Fn(TileDataKey, &FetchTask) -> bool,
+    ) -> Option<(TileDataKey, f64, f64)> {
         let mut best_key: Option<TileDataKey> = None;
         let mut best_score = f64::NEG_INFINITY;
         let mut best_dist = 0.0;
@@ -3245,7 +3329,8 @@ impl NetworkTileSource {
 
     /// Convenience constructor targeting standard OpenStreetMap tiles.
     pub fn osm() -> Self {
-        Self::from_preset(TileProviderPreset::OpenStreetMap).with_elevation_preset(TileElevationPreset::None)
+        Self::from_preset(TileProviderPreset::OpenStreetMap)
+            .with_elevation_preset(TileElevationPreset::None)
     }
 
     /// Convenience constructor targeting open satellite world imagery (ArcGIS World Imagery)
@@ -3550,7 +3635,8 @@ impl NetworkTileSource {
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.provider.headers.push((name.into(), value.into()));
         if self.uses_default_transport {
-            let t = Arc::new(StandardHttpTransport::new().with_headers(self.provider.headers.clone()));
+            let t =
+                Arc::new(StandardHttpTransport::new().with_headers(self.provider.headers.clone()));
             self.respawn_workers(t);
         }
         self
@@ -3957,6 +4043,9 @@ impl NetworkTileSource {
             cv.notify_all();
             return;
         }
+        if !is_disk_hit && template_requires_api_key(template) && !self.provider.has_api_key() {
+            return;
+        }
         let url = format_tile_url(
             template,
             tile,
@@ -3993,7 +4082,10 @@ impl NetworkTileSource {
         self.queue
             .0
             .lock()
-            .map(|g| g.not_found_keys.contains(&(data_key, g.imagery_provider_gen)))
+            .map(|g| {
+                g.not_found_keys
+                    .contains(&(data_key, g.imagery_provider_gen))
+            })
             .unwrap_or(false)
     }
 
@@ -4037,7 +4129,8 @@ impl NetworkTileSource {
             if let Some(ref path) = parent_disk {
                 if path.is_file() {
                     if self.sync_imagery_disk_budget > 0 {
-                        self.sync_imagery_disk_budget = self.sync_imagery_disk_budget.saturating_sub(1);
+                        self.sync_imagery_disk_budget =
+                            self.sync_imagery_disk_budget.saturating_sub(1);
                         if let Ok(bytes) = std::fs::read(path) {
                             match Self::decode_imagery_bytes(&bytes, self.default_tile_size) {
                                 Ok(img) => {
@@ -4201,7 +4294,15 @@ impl NetworkTileSource {
                         }
                     }
                 } else {
-                    self.enqueue_fetch(data_key, key, weight * 8.0, &template, false, disk_path, true);
+                    self.enqueue_fetch(
+                        data_key,
+                        key,
+                        weight * 8.0,
+                        &template,
+                        false,
+                        disk_path,
+                        true,
+                    );
                     return Ok(None);
                 }
             }
@@ -4468,4 +4569,3 @@ pub fn is_unavailable_placeholder_tile(width: u32, height: u32, rgba: &[u8]) -> 
         && bg_ratio >= 0.86
         && (text_contrast_samples >= 8 || bg_ratio >= 0.995)
 }
-

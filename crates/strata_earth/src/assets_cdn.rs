@@ -193,7 +193,11 @@ impl AssetManifest {
                     .get("sha256")
                     .and_then(Json::as_str)
                     .map(|s| s.to_ascii_lowercase());
-                let bytes = val.get("bytes").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64;
+                let bytes = val
+                    .get("bytes")
+                    .and_then(Json::as_f64)
+                    .unwrap_or(0.0)
+                    .max(0.0) as u64;
                 let legacy_filename = val
                     .get("legacy_filename")
                     .and_then(Json::as_str)
@@ -226,24 +230,39 @@ impl AssetManifest {
     pub fn to_json_string(&self) -> String {
         let mut keys: Vec<&String> = self.entries.keys().collect();
         keys.sort();
-        let mut out = format!("{{\n  \"schema_version\": {},\n  \"assets\": {{", self.schema_version.max(1));
+        let mut out = format!(
+            "{{\n  \"schema_version\": {},\n  \"assets\": {{",
+            self.schema_version.max(1)
+        );
         for (idx, k) in keys.iter().enumerate() {
             let e = &self.entries[*k];
             if idx > 0 {
                 out.push(',');
             }
             out.push_str(&format!("\n    \"{}\": {{", escape_json_str(&e.key)));
-            out.push_str(&format!("\n      \"filename\": \"{}\",", escape_json_str(&e.filename)));
+            out.push_str(&format!(
+                "\n      \"filename\": \"{}\",",
+                escape_json_str(&e.filename)
+            ));
             out.push_str(&format!("\n      \"version\": {},", e.version));
             out.push_str(&format!("\n      \"bytes\": {}", e.bytes));
             if let Some(ref sha) = e.sha256 {
-                out.push_str(&format!(",\n      \"sha256\": \"{}\"", escape_json_str(sha)));
+                out.push_str(&format!(
+                    ",\n      \"sha256\": \"{}\"",
+                    escape_json_str(sha)
+                ));
             }
             if let Some(ref leg) = e.legacy_filename {
-                out.push_str(&format!(",\n      \"legacy_filename\": \"{}\"", escape_json_str(leg)));
+                out.push_str(&format!(
+                    ",\n      \"legacy_filename\": \"{}\"",
+                    escape_json_str(leg)
+                ));
             }
             if let Some(ref lic) = e.license {
-                out.push_str(&format!(",\n      \"license\": \"{}\"", escape_json_str(lic)));
+                out.push_str(&format!(
+                    ",\n      \"license\": \"{}\"",
+                    escape_json_str(lic)
+                ));
             }
             out.push_str("\n    }");
         }
@@ -281,17 +300,20 @@ pub fn versioned_legacy_filename(filename: &str, version: u32) -> String {
 /// Computes lowercase hexadecimal SHA-256 digest of `data` in pure Rust.
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
@@ -383,15 +405,18 @@ pub fn http_get_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<
         .build();
     let resp = agent
         .get(url)
-        .set("User-Agent", "StrataEarth/0.1 (+https://github.com/strataui/earth)")
+        .set(
+            "User-Agent",
+            "StrataEarth/0.1 (+https://github.com/strataui/earth)",
+        )
         .call()
         .map_err(|e| format!("GET {url}: {e}"))?;
     let mut reader = resp.into_reader();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 32 * 1024];
     loop {
-        let n = std::io::Read::read(&mut reader, &mut chunk)
-            .map_err(|e| format!("read {url}: {e}"))?;
+        let n =
+            std::io::Read::read(&mut reader, &mut chunk).map_err(|e| format!("read {url}: {e}"))?;
         if n == 0 {
             break;
         }
@@ -439,7 +464,9 @@ impl AssetManager {
             }
         }
         if cfg.offline || !cfg.auto_download {
-            return Err(format!("asset {filename} not in local cache (offline/auto_download=false)"));
+            return Err(format!(
+                "asset {filename} not in local cache (offline/auto_download=false)"
+            ));
         }
 
         let urls = cfg.candidate_urls_for(filename, legacy_filename);

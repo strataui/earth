@@ -5,9 +5,9 @@ use crate::geodesy::{
     build_tile_local_rtc_mesh_morphed, geodetic_to_ecef, is_canonical_2d_morph, level_for_altitude,
     retained_camera_uniforms_for_morph, screen_to_ray_for_morph, stabilized_surface_morph,
     tile_bounding_sphere, tile_bounds, tile_bounds_mercator, traverse_quadtree_lod_2d_flat,
-    traverse_quadtree_lod_frustum6_with_relief, wgs84, EarthCamera, Frustum6, Geodetic,
-    LocalFrame, PatchBounds, SurfaceMorphParams, TileKey, TileProjection,
-    CANONICAL_2D_MORPH_THRESHOLD, MAX_QUADTREE_LEAVES,
+    traverse_quadtree_lod_frustum6_with_relief, wgs84, EarthCamera, Frustum6, Geodetic, LocalFrame,
+    PatchBounds, SurfaceMorphParams, TileKey, TileProjection, CANONICAL_2D_MORPH_THRESHOLD,
+    MAX_QUADTREE_LEAVES,
 };
 use crate::gltf::WeatherConfig;
 use crate::plugins::{
@@ -278,7 +278,9 @@ pub(crate) fn tile_grid_y(projection: TileProjection, lat_deg: f64) -> f64 {
             (0.5 - ((1.0 + sin_lat) / (1.0 - sin_lat)).ln() / (4.0 * std::f64::consts::PI))
                 .clamp(0.0, 1.0)
         }
-        TileProjection::Geographic4326 => ((90.0 - lat_deg.clamp(-90.0, 90.0)) / 180.0).clamp(0.0, 1.0),
+        TileProjection::Geographic4326 => {
+            ((90.0 - lat_deg.clamp(-90.0, 90.0)) / 180.0).clamp(0.0, 1.0)
+        }
     }
 }
 
@@ -453,6 +455,26 @@ struct LastResolvedLeafElev {
     last_used_frame: u64,
 }
 
+#[derive(Clone)]
+struct LastLeafImagery {
+    resolved_key: TileKey,
+    tex_id: u64,
+    tex_rev: u64,
+    texture: Arc<RetainedTileTexture>,
+}
+
+#[derive(Clone)]
+struct TileImageryCrossfade {
+    prev_key: TileKey,
+    prev_tex_id: u64,
+    prev_tex_rev: u64,
+    prev_texture: Arc<RetainedTileTexture>,
+    target_key: TileKey,
+    target_tex_id: u64,
+    target_tex_rev: u64,
+    started_at: Instant,
+}
+
 fn sample_leaf_elev_grid(
     leaf: TileKey,
     elev_tile: TileKey,
@@ -619,6 +641,11 @@ pub struct RetainedTerrainBuilder {
     elev_mean_cache: HashMap<(TileKey, u64), f64>,
     tile_elev_morph: HashMap<TileKey, TileElevMorphState>,
     last_leaf_elevs: HashMap<TileKey, LastResolvedLeafElev>,
+    tile_imagery_crossfade: HashMap<TileKey, TileImageryCrossfade>,
+    prev_frame_leaf_imagery: HashMap<TileKey, LastLeafImagery>,
+    cur_frame_leaf_imagery: HashMap<TileKey, LastLeafImagery>,
+    active_crossfade_duration: Option<Duration>,
+    frame_build_instant: Instant,
     elev_rev: u64,
     last_elev_content_hash: u64,
     ground_snapshot: Option<Arc<RwLock<Arc<GroundElevSnapshot>>>>,
@@ -716,9 +743,16 @@ impl RetainedTerrainBuilder {
             elev_mean_cache: HashMap::new(),
             tile_elev_morph: HashMap::new(),
             last_leaf_elevs: HashMap::new(),
+            tile_imagery_crossfade: HashMap::new(),
+            prev_frame_leaf_imagery: HashMap::new(),
+            cur_frame_leaf_imagery: HashMap::new(),
+            active_crossfade_duration: None,
+            frame_build_instant: Instant::now(),
             elev_rev: 0,
             last_elev_content_hash: 0,
-            ground_snapshot: Some(Arc::new(RwLock::new(Arc::new(GroundElevSnapshot::default())))),
+            ground_snapshot: Some(Arc::new(RwLock::new(Arc::new(
+                GroundElevSnapshot::default(),
+            )))),
             world: Arc::new(RwLock::new(EarthWorld::new())),
             next_tex_id,
             next_revision: 1,
@@ -901,6 +935,9 @@ impl RetainedTerrainBuilder {
         self.textures.clear();
         self.night_textures.clear();
         self.plugin_textures.clear();
+        self.tile_imagery_crossfade.clear();
+        self.prev_frame_leaf_imagery.clear();
+        self.cur_frame_leaf_imagery.clear();
         if clear_elevation {
             self.meshes.clear();
             self.cached_elev_arcs.clear();
@@ -937,6 +974,12 @@ impl RetainedTerrainBuilder {
         !self.tile_elev_morph.is_empty()
     }
 
+    /// Returns `true` while any visible tile is mid-way through a smooth GPU imagery crossfade.
+    #[inline]
+    pub fn has_active_imagery_crossfades(&self) -> bool {
+        !self.tile_imagery_crossfade.is_empty()
+    }
+
     /// Monotonically increasing revision bumped whenever resolved elevation data changes.
     #[inline]
     pub fn elev_revision(&self) -> u64 {
@@ -945,7 +988,7 @@ impl RetainedTerrainBuilder {
 
     /// Returns `true` when neither background cloudmap/skybox/satellites/plugins nor ocean waves require rebuilding.
     pub fn frame_cache_valid_for_fast_path(&self, input: &EarthInput) -> bool {
-        if !self.tile_elev_morph.is_empty() {
+        if !self.tile_elev_morph.is_empty() || !self.tile_imagery_crossfade.is_empty() {
             return false;
         }
         if self.last_plugin_rev != self.plugins.revision() {
@@ -993,7 +1036,12 @@ impl RetainedTerrainBuilder {
             let k = (1.0 - map_t as f32).clamp(0.0, 1.0);
             let scale_col = |c: Color| {
                 let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                Color::rgba(to_u8(c.r() * k), to_u8(c.g() * k), to_u8(c.b() * k), to_u8(c.a()))
+                Color::rgba(
+                    to_u8(c.r() * k),
+                    to_u8(c.g() * k),
+                    to_u8(c.b() * k),
+                    to_u8(c.a()),
+                )
             };
             bg = match bg {
                 Background3D::VerticalGradient { top, bottom } => Background3D::VerticalGradient {
@@ -1028,12 +1076,8 @@ impl RetainedTerrainBuilder {
                 }
             })
         };
-        let morph = stabilized_morph_params(
-            cam.focus,
-            morph_flat_t as f64,
-            map_t,
-            input.tile_projection,
-        );
+        let morph =
+            stabilized_morph_params(cam.focus, morph_flat_t as f64, map_t, input.tile_projection);
         let mut u = retained_camera_uniforms_for_morph(
             &cam,
             morph,
@@ -1159,15 +1203,19 @@ impl RetainedTerrainBuilder {
                 stats.texture_cache_hits += 1;
                 return (entry.id, entry.revision, Arc::clone(&entry.texture));
             }
+            // Allocate a distinct texture ID when pixel content changes (e.g. embedded basemap
+            // placeholder replaced by live network imagery at the same z/x/y) so GPU crossfade
+            // can keep the outgoing texture resident in a separate atlas layer while fading in.
+            let id = *next_tex_id;
+            *next_tex_id += 1;
             let rev = entry.revision + 1;
             let tex = Arc::new(RetainedTileTexture {
-                id: entry.id,
+                id,
                 revision: rev,
                 width: img.width,
                 height: img.height,
                 rgba8: Arc::new(img.pixels.clone()),
             });
-            let id = entry.id;
             map.insert(
                 key,
                 CachedTexEntry {
@@ -1415,10 +1463,8 @@ impl RetainedTerrainBuilder {
                 return;
             }
             let target = cap * 3 / 4;
-            let mut entries: Vec<(K, u64)> = map
-                .iter()
-                .map(|(k, v)| (k.clone(), frame_of(v)))
-                .collect();
+            let mut entries: Vec<(K, u64)> =
+                map.iter().map(|(k, v)| (k.clone(), frame_of(v))).collect();
             entries.sort_by_key(|&(_, f)| f);
             let remove_n = entries.len().saturating_sub(target);
             for (k, _) in entries.into_iter().take(remove_n) {
@@ -1427,9 +1473,15 @@ impl RetainedTerrainBuilder {
         }
 
         trim_oldest(&mut self.meshes, MAX_CACHED_MESHES, |m| m.last_used_frame);
-        trim_oldest(&mut self.textures, MAX_CACHED_TEXTURES, |t| t.last_used_frame);
-        trim_oldest(&mut self.night_textures, MAX_CACHED_NIGHT, |t| t.last_used_frame);
-        trim_oldest(&mut self.plugin_textures, MAX_CACHED_TEXTURES, |t| t.last_used_frame);
+        trim_oldest(&mut self.textures, MAX_CACHED_TEXTURES, |t| {
+            t.last_used_frame
+        });
+        trim_oldest(&mut self.night_textures, MAX_CACHED_NIGHT, |t| {
+            t.last_used_frame
+        });
+        trim_oldest(&mut self.plugin_textures, MAX_CACHED_TEXTURES, |t| {
+            t.last_used_frame
+        });
         if self.elev_mean_cache.len() > MAX_CACHED_ELEV_MEANS {
             self.elev_mean_cache.clear();
         }
@@ -1772,8 +1824,16 @@ fn sample_neighbor_edges_for_leaf(
     let n = res.clamp(2, 65) as usize;
     let denom = (n - 1) as f32;
     let per_axis = leaf.tiles_per_axis();
-    let x_w = if leaf.x == 0 { per_axis - 1 } else { leaf.x - 1 };
-    let x_e = if leaf.x + 1 >= per_axis { 0 } else { leaf.x + 1 };
+    let x_w = if leaf.x == 0 {
+        per_axis - 1
+    } else {
+        leaf.x - 1
+    };
+    let x_e = if leaf.x + 1 >= per_axis {
+        0
+    } else {
+        leaf.x + 1
+    };
     let y_n = leaf.y.checked_sub(1);
     let y_s = if leaf.y + 1 < per_axis {
         Some(leaf.y + 1)
@@ -1948,12 +2008,14 @@ fn sample_neighbor_edges_for_leaf(
 }
 
 impl RetainedTerrainBuilder {
-
     fn resolve_environment_assets(
         &mut self,
         input: &EarthInput,
         frame_ctx: &EarthPluginFrameContext<'_>,
-    ) -> (Option<Arc<RetainedEnvironmentAssets>>, Arc<Vec<SatelliteElement>>) {
+    ) -> (
+        Option<Arc<RetainedEnvironmentAssets>>,
+        Arc<Vec<SatelliteElement>>,
+    ) {
         let ll = input.low_level_state();
         let flat_t = ll.local_25d_blend.max(ll.map_2d_morph);
         let weather_active = self.plugins.is_active(WeatherPlugin::ID);
@@ -2021,7 +2083,8 @@ impl RetainedTerrainBuilder {
             .intersects(EarthPluginHooks::ENVIRONMENT)
         {
             let mut env_val = (*env).clone();
-            self.plugins.run_prepare_environment(frame_ctx, &mut env_val);
+            self.plugins
+                .run_prepare_environment(frame_ctx, &mut env_val);
             env = Arc::new(env_val);
         }
         (Some(env), sat_elements)
@@ -2081,6 +2144,169 @@ impl RetainedTerrainBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn resolve_tile_imagery_crossfade(
+        &mut self,
+        imagery_tile: TileKey,
+        resolved_key: TileKey,
+        tid: u64,
+        trev: u64,
+        tex: &Arc<RetainedTileTexture>,
+        textures_out: &mut Vec<Arc<RetainedTileTexture>>,
+        seen_tex_ids: &mut HashSet<u64>,
+    ) -> (Option<u64>, u64, [f32; 4], f32) {
+        self.cur_frame_leaf_imagery.insert(
+            imagery_tile,
+            LastLeafImagery {
+                resolved_key,
+                tex_id: tid,
+                tex_rev: trev,
+                texture: Arc::clone(tex),
+            },
+        );
+        let Some(fade_dur) = self.active_crossfade_duration else {
+            return (None, 0, [0.0, 0.0, 1.0, 1.0], 1.0);
+        };
+        let now = self.frame_build_instant;
+        let dur_s = fade_dur.as_secs_f32().max(1e-3);
+
+        if let Some(existing) = self.tile_imagery_crossfade.get(&imagery_tile).cloned() {
+            if existing.target_tex_id != tid || existing.target_tex_rev != trev {
+                if resolved_key.level >= existing.target_key.level {
+                    let prev_raw_t = (now
+                        .saturating_duration_since(existing.started_at)
+                        .as_secs_f32()
+                        / dur_s)
+                        .clamp(0.0, 1.0);
+                    let chained = if prev_raw_t >= 0.45 {
+                        self.prev_frame_leaf_imagery
+                            .get(&imagery_tile)
+                            .filter(|p| {
+                                p.tex_id != tid && imagery_tile.level >= p.resolved_key.level
+                            })
+                            .map(|p| TileImageryCrossfade {
+                                prev_key: p.resolved_key,
+                                prev_tex_id: p.tex_id,
+                                prev_tex_rev: p.tex_rev,
+                                prev_texture: Arc::clone(&p.texture),
+                                target_key: resolved_key,
+                                target_tex_id: tid,
+                                target_tex_rev: trev,
+                                started_at: now,
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(next_xf) = chained {
+                        self.tile_imagery_crossfade.insert(imagery_tile, next_xf);
+                    } else if existing.prev_tex_id != tid
+                        && imagery_tile.level >= existing.prev_key.level
+                    {
+                        self.tile_imagery_crossfade.insert(
+                            imagery_tile,
+                            TileImageryCrossfade {
+                                prev_key: existing.prev_key,
+                                prev_tex_id: existing.prev_tex_id,
+                                prev_tex_rev: existing.prev_tex_rev,
+                                prev_texture: existing.prev_texture,
+                                target_key: resolved_key,
+                                target_tex_id: tid,
+                                target_tex_rev: trev,
+                                started_at: now,
+                            },
+                        );
+                    } else {
+                        self.tile_imagery_crossfade.remove(&imagery_tile);
+                    }
+                } else {
+                    self.tile_imagery_crossfade.remove(&imagery_tile);
+                }
+            }
+        } else {
+            let mut matched: Option<(TileKey, LastLeafImagery)> = self
+                .prev_frame_leaf_imagery
+                .get(&imagery_tile)
+                .cloned()
+                .map(|p| (imagery_tile, p));
+            if matched.is_none() {
+                let mut probe = imagery_tile.parent();
+                for _ in 0..3 {
+                    let Some(parent_key) = probe else {
+                        break;
+                    };
+                    if let Some(prev) = self.prev_frame_leaf_imagery.get(&parent_key) {
+                        matched = Some((parent_key, prev.clone()));
+                        break;
+                    }
+                    probe = parent_key.parent();
+                }
+            }
+            if let Some((matched_key, prev)) = matched {
+                // If an ancestor leaf split into children while mid-crossfade toward the same
+                // resolved texture, inherit its active crossfade without resetting the timer.
+                let inherited = if matched_key != imagery_tile {
+                    self.tile_imagery_crossfade
+                        .get(&matched_key)
+                        .filter(|pxf| {
+                            pxf.target_key == resolved_key
+                                && pxf.target_tex_id == tid
+                                && pxf.target_tex_rev == trev
+                                && pxf.prev_tex_id != tid
+                                && imagery_tile.level >= pxf.prev_key.level
+                        })
+                        .cloned()
+                } else {
+                    None
+                };
+                if let Some(pxf) = inherited {
+                    self.tile_imagery_crossfade.insert(imagery_tile, pxf);
+                } else {
+                    let is_upgrade = resolved_key.level > prev.resolved_key.level
+                        || (resolved_key.level == prev.resolved_key.level
+                            && (tid != prev.tex_id || trev != prev.tex_rev));
+                    if is_upgrade
+                        && prev.tex_id != tid
+                        && imagery_tile.level >= prev.resolved_key.level
+                    {
+                        self.tile_imagery_crossfade.insert(
+                            imagery_tile,
+                            TileImageryCrossfade {
+                                prev_key: prev.resolved_key,
+                                prev_tex_id: prev.tex_id,
+                                prev_tex_rev: prev.tex_rev,
+                                prev_texture: prev.texture,
+                                target_key: resolved_key,
+                                target_tex_id: tid,
+                                target_tex_rev: trev,
+                                started_at: now,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(xf) = self.tile_imagery_crossfade.get(&imagery_tile) {
+            let raw_t = (now.saturating_duration_since(xf.started_at).as_secs_f32() / dur_s)
+                .clamp(0.0, 1.0);
+            if raw_t >= 1.0 {
+                self.tile_imagery_crossfade.remove(&imagery_tile);
+                (None, 0, [0.0, 0.0, 1.0, 1.0], 1.0)
+            } else {
+                let alpha = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+                let blend_uv_rect = Self::ancestor_uv_rect(imagery_tile, xf.prev_key);
+                let prev_tex_id = xf.prev_tex_id;
+                let prev_tex_rev = xf.prev_tex_rev;
+                if seen_tex_ids.insert(prev_tex_id) {
+                    textures_out.push(Arc::clone(&xf.prev_texture));
+                }
+                (Some(prev_tex_id), prev_tex_rev, blend_uv_rect, alpha)
+            }
+        } else {
+            (None, 0, [0.0, 0.0, 1.0, 1.0], 1.0)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_tile_instance(
         &mut self,
         imagery_tile: TileKey,
@@ -2102,7 +2328,16 @@ impl RetainedTerrainBuilder {
         instances_out: &mut Vec<RetainedTileInstance>,
         emitted_meta: &mut Vec<(TileKey, TileKeyId, PatchBounds, bool, bool)>,
     ) {
-        let (tex_id, tex_rev, uv_rect, tint) = if let Some((resolved_key, tid, trev, rect, tex)) =
+        let (
+            tex_id,
+            tex_rev,
+            uv_rect,
+            tint,
+            blend_texture_id,
+            blend_texture_revision,
+            blend_uv_rect,
+            blend_alpha,
+        ) = if let Some((resolved_key, tid, trev, rect, tex)) =
             self.resolve_imagery_or_ancestor(imagery_tile, source, max_tile_level, stats)
         {
             let target_level = imagery_tile.level.min(max_tile_level);
@@ -2114,13 +2349,41 @@ impl RetainedTerrainBuilder {
             loaded_imagery
                 .entry(resolved_key)
                 .or_insert_with(|| Arc::clone(&tex));
+            let (btid, btrev, buv, balpha) = self.resolve_tile_imagery_crossfade(
+                imagery_tile,
+                resolved_key,
+                tid,
+                trev,
+                &tex,
+                textures_out,
+                seen_tex_ids,
+            );
             if seen_tex_ids.insert(tid) {
                 textures_out.push(tex);
             }
-            (Some(tid), trev, rect, [1.0, 1.0, 1.0, 1.0])
+            (
+                Some(tid),
+                trev,
+                rect,
+                [1.0, 1.0, 1.0, 1.0],
+                btid,
+                btrev,
+                buv,
+                balpha,
+            )
         } else {
+            self.tile_imagery_crossfade.remove(&imagery_tile);
             self.last_build_debug.missing_imagery_tiles += 1;
-            (None, 0, [0.0, 0.0, 1.0, 1.0], fallback_tint)
+            (
+                None,
+                0,
+                [0.0, 0.0, 1.0, 1.0],
+                fallback_tint,
+                None,
+                0,
+                [0.0, 0.0, 1.0, 1.0],
+                1.0,
+            )
         };
         let (night_texture_id, night_texture_revision, night_uv_rect) = self
             .resolve_night_for_tile(
@@ -2143,14 +2406,12 @@ impl RetainedTerrainBuilder {
             night_texture_id,
             night_texture_revision,
             night_uv_rect,
+            blend_texture_id,
+            blend_texture_revision,
+            blend_uv_rect,
+            blend_alpha,
         });
-        emitted_meta.push((
-            imagery_tile,
-            key_id,
-            bounds,
-            want_night_tiles,
-            elev_enabled,
-        ));
+        emitted_meta.push((imagery_tile, key_id, bounds, want_night_tiles, elev_enabled));
     }
 
     /// Synchronously builds an immediate Frame-0 [`RetainedTerrainFrame`] containing the
@@ -2273,6 +2534,7 @@ impl RetainedTerrainBuilder {
                 night_texture_id: None,
                 night_texture_revision: 0,
                 night_uv_rect: [0.0, 0.0, 1.0, 1.0],
+                ..Default::default()
             });
             stats.visible_tiles = 1;
         }
@@ -2325,6 +2587,17 @@ impl RetainedTerrainBuilder {
         idle_factor: f32,
     ) -> (Arc<RetainedTerrainFrame>, RetainedBuildStats) {
         let build_start = Instant::now();
+        self.frame_build_instant = build_start;
+        self.cur_frame_leaf_imagery.clear();
+        self.active_crossfade_duration =
+            if input.tile_crossfade_enabled && input.tile_crossfade_ms > 0 {
+                Some(Duration::from_millis(
+                    input.tile_crossfade_ms.clamp(30, 2_000) as u64,
+                ))
+            } else {
+                self.tile_imagery_crossfade.clear();
+                None
+            };
         self.frame_counter = self.frame_counter.wrapping_add(1);
         self.last_build_debug = TerrainBuildDebugSummary {
             elevation_enabled: input.elevation_enabled,
@@ -2391,246 +2664,362 @@ impl RetainedTerrainBuilder {
 
         if input.layers.terrain {
             match effective_mode {
-            SurfaceMode::QuadtreeLod => {
-                let morph = stabilized_morph_params(
-                    input.camera.focus,
-                    (ll.local_25d_blend.max(ll.map_2d_morph)) as f64,
-                    ll.map_2d_morph as f64,
-                    input.tile_projection,
-                );
-                let morph_sig = mesh_morph_signature(morph);
-                let horizon_cull = ll.map_2d_morph <= 1e-4;
-                let up_override = if ll.map_2d_morph > 1e-4 {
-                    None
-                } else {
-                    input.camera_up_ecef.map(|u| DVec3::new(u[0], u[1], u[2]))
-                };
-                let is_flat_2d = is_canonical_2d_morph(ll.map_2d_morph as f64)
-                    && (ll.local_25d_blend.max(ll.map_2d_morph) as f64)
-                        >= CANONICAL_2D_MORPH_THRESHOLD;
-                let eff_elev_enabled =
-                    input.elevation_enabled && !is_flat_2d && input.camera.altitude_m() <= 350_000.0;
-                let idle_lod = input.idle_high_res.to_lod_params(idle_factor);
-                let leaf_items: Vec<(TileKey, i32)> = if is_flat_2d {
-                    let eff_sse = if idle_lod.is_active() {
-                        (input.sse_threshold * idle_lod.sse_scale).max(0.5)
+                SurfaceMode::QuadtreeLod => {
+                    let morph = stabilized_morph_params(
+                        input.camera.focus,
+                        (ll.local_25d_blend.max(ll.map_2d_morph)) as f64,
+                        ll.map_2d_morph as f64,
+                        input.tile_projection,
+                    );
+                    let morph_sig = mesh_morph_signature(morph);
+                    let horizon_cull = ll.map_2d_morph <= 1e-4;
+                    let up_override = if ll.map_2d_morph > 1e-4 {
+                        None
                     } else {
-                        input.sse_threshold
+                        input.camera_up_ecef.map(|u| DVec3::new(u[0], u[1], u[2]))
                     };
-                    let leaf_cap = MAX_QUADTREE_LEAVES
-                        + if idle_lod.is_active() {
-                            idle_lod.extra_leaves
+                    let is_flat_2d = is_canonical_2d_morph(ll.map_2d_morph as f64)
+                        && (ll.local_25d_blend.max(ll.map_2d_morph) as f64)
+                            >= CANONICAL_2D_MORPH_THRESHOLD;
+                    let eff_elev_enabled = input.elevation_enabled
+                        && !is_flat_2d
+                        && input.camera.altitude_m() <= 350_000.0;
+                    let idle_lod = input.idle_high_res.to_lod_params(idle_factor);
+                    let leaf_items: Vec<(TileKey, i32)> = if is_flat_2d {
+                        let eff_sse = if idle_lod.is_active() {
+                            (input.sse_threshold * idle_lod.sse_scale).max(0.5)
                         } else {
-                            0
+                            input.sse_threshold
                         };
-                    traverse_quadtree_lod_2d_flat(
-                        &input.camera,
-                        input.viewport.width.max(1.0) as f64,
-                        input.viewport.height.max(1.0) as f64,
-                        eff_sse,
-                        input.max_tile_level,
-                        grid,
-                        leaf_cap,
-                        input.tile_projection,
-                    )
-                } else {
-                    let src_ro: &dyn TileSource = &*source;
-                    traverse_quadtree_lod_frustum6_with_relief(
-                        &input.camera,
-                        up_override,
-                        input.viewport.width.max(1.0) as f64,
-                        input.viewport.height.max(1.0) as f64,
-                        input.sse_threshold,
-                        input.max_tile_level,
-                        grid,
-                        horizon_cull,
-                        MAX_QUADTREE_LEAVES,
-                        input.tile_projection,
-                        idle_lod,
-                        eff_elev_enabled,
-                        if eff_elev_enabled {
-                            ground_elev_focus
-                        } else {
-                            0.0
-                        },
-                        |k| self.tile_average_altitude_m(k, eff_elev_enabled, src_ro),
-                    )
-                    .into_iter()
-                    .map(|k| (k, 0))
-                    .collect()
-                };
-                let cam_placement = input.camera.placement_with_up(up_override);
-                let cam_eye_ecef = cam_placement.eye;
-                let cam_forward_ecef = cam_placement.aim.sub(cam_placement.eye).normalize();
-                let focus_east = LocalFrame::at(morph.focus.lat_deg, morph.focus.lon_deg).east;
-                let world_circ = 2.0 * std::f64::consts::PI * wgs84::A;
-                let mut leaf_flags: Vec<(bool, bool)> = vec![(false, eff_elev_enabled); leaf_items.len()];
-                if tile_hooks_active && !leaf_items.is_empty() {
-                    let mut ctxs: Vec<EarthTileBuildContext<'_>> = leaf_items
-                        .iter()
-                        .map(|&(leaf, _)| {
-                            let bounds = match input.tile_projection {
-                                TileProjection::WebMercator => tile_bounds_mercator(leaf),
-                                TileProjection::Geographic4326 => tile_bounds(leaf),
+                        let leaf_cap = MAX_QUADTREE_LEAVES
+                            + if idle_lod.is_active() {
+                                idle_lod.extra_leaves
+                            } else {
+                                0
                             };
-                            EarthTileBuildContext {
-                                input,
-                                key: leaf,
-                                key_id: TileKeyId::quadtree(leaf.level, leaf.x, leaf.y),
-                                bounds,
-                                want_night_tiles: false,
-                                elevation_enabled: eff_elev_enabled,
+                        traverse_quadtree_lod_2d_flat(
+                            &input.camera,
+                            input.viewport.width.max(1.0) as f64,
+                            input.viewport.height.max(1.0) as f64,
+                            eff_sse,
+                            input.max_tile_level,
+                            grid,
+                            leaf_cap,
+                            input.tile_projection,
+                        )
+                    } else {
+                        let src_ro: &dyn TileSource = &*source;
+                        traverse_quadtree_lod_frustum6_with_relief(
+                            &input.camera,
+                            up_override,
+                            input.viewport.width.max(1.0) as f64,
+                            input.viewport.height.max(1.0) as f64,
+                            input.sse_threshold,
+                            input.max_tile_level,
+                            grid,
+                            horizon_cull,
+                            MAX_QUADTREE_LEAVES,
+                            input.tile_projection,
+                            idle_lod,
+                            eff_elev_enabled,
+                            if eff_elev_enabled {
+                                ground_elev_focus
+                            } else {
+                                0.0
+                            },
+                            |k| self.tile_average_altitude_m(k, eff_elev_enabled, src_ro),
+                        )
+                        .into_iter()
+                        .map(|k| (k, 0))
+                        .collect()
+                    };
+                    let cam_placement = input.camera.placement_with_up(up_override);
+                    let cam_eye_ecef = cam_placement.eye;
+                    let cam_forward_ecef = cam_placement.aim.sub(cam_placement.eye).normalize();
+                    let focus_east = LocalFrame::at(morph.focus.lat_deg, morph.focus.lon_deg).east;
+                    let world_circ = 2.0 * std::f64::consts::PI * wgs84::A;
+                    let mut leaf_flags: Vec<(bool, bool)> =
+                        vec![(false, eff_elev_enabled); leaf_items.len()];
+                    if tile_hooks_active && !leaf_items.is_empty() {
+                        let mut ctxs: Vec<EarthTileBuildContext<'_>> = leaf_items
+                            .iter()
+                            .map(|&(leaf, _)| {
+                                let bounds = match input.tile_projection {
+                                    TileProjection::WebMercator => tile_bounds_mercator(leaf),
+                                    TileProjection::Geographic4326 => tile_bounds(leaf),
+                                };
+                                EarthTileBuildContext {
+                                    input,
+                                    key: leaf,
+                                    key_id: TileKeyId::quadtree(leaf.level, leaf.x, leaf.y),
+                                    bounds,
+                                    want_night_tiles: false,
+                                    elevation_enabled: eff_elev_enabled,
+                                }
+                            })
+                            .collect();
+                        self.plugins.run_tile_begin_batch(&mut ctxs);
+                        for (dst, c) in leaf_flags.iter_mut().zip(ctxs.iter()) {
+                            *dst = (c.want_night_tiles, c.elevation_enabled);
+                        }
+                    }
+                    // Pass 1: resolve native/child/ancestor elevations for every unique visible leaf.
+                    let mut working_elevs: HashMap<TileKey, ResolvedLeafElev> =
+                        HashMap::with_capacity(leaf_items.len());
+                    let mut any_missing_elev = false;
+                    let mut any_coarse_elev = false;
+                    for (&(leaf, _), &(_, leaf_elev_enabled)) in
+                        leaf_items.iter().zip(leaf_flags.iter())
+                    {
+                        if working_elevs.contains_key(&leaf) {
+                            continue;
+                        }
+                        if !leaf_elev_enabled {
+                            working_elevs.insert(
+                                leaf,
+                                ResolvedLeafElev {
+                                    elev_tile: leaf,
+                                    is_exact: true,
+                                    is_synthesized: false,
+                                    elev_err: false,
+                                    elev: None,
+                                    elev_hash: 0,
+                                },
+                            );
+                            continue;
+                        }
+                        let elev_lookup = self.resolve_elevation_or_ancestor(leaf, true, source);
+                        let elev_err = elev_lookup.is_err();
+                        let (mut elev_opt, mut elev_tile) = elev_lookup.unwrap_or((None, leaf));
+                        let exact_level = leaf.level.min(15);
+                        let mut is_exact = elev_opt.is_some() && elev_tile.level >= exact_level;
+                        let mut is_synthesized = false;
+
+                        // Zoom-out fast path: if exact DEM isn't loaded yet but all 4 child DEMs are
+                        // already cached, downsample them directly instead of dropping to coarse/flat.
+                        if !is_exact && !is_flat_2d {
+                            if let Some(down) = Self::downsample_cached_children(leaf, grid, source)
+                            {
+                                elev_opt = Some(down);
+                                elev_tile = leaf;
+                                is_exact = true;
+                                is_synthesized = true;
                             }
-                        })
-                        .collect();
-                    self.plugins.run_tile_begin_batch(&mut ctxs);
-                    for (dst, c) in leaf_flags.iter_mut().zip(ctxs.iter()) {
-                        *dst = (c.want_night_tiles, c.elevation_enabled);
-                    }
-                }
-                // Pass 1: resolve native/child/ancestor elevations for every unique visible leaf.
-                let mut working_elevs: HashMap<TileKey, ResolvedLeafElev> =
-                    HashMap::with_capacity(leaf_items.len());
-                let mut any_missing_elev = false;
-                let mut any_coarse_elev = false;
-                for (&(leaf, _), &(_, leaf_elev_enabled)) in
-                    leaf_items.iter().zip(leaf_flags.iter())
-                {
-                    if working_elevs.contains_key(&leaf) {
-                        continue;
-                    }
-                    if !leaf_elev_enabled {
+                        }
+
+                        let elev_hash = hash_elevation_64(elev_opt.as_ref());
+                        let elev_arc = if let Some(ref e) = elev_opt {
+                            if !is_synthesized {
+                                record_frame_elevation(
+                                    &mut self.cached_elev_arcs,
+                                    &mut frame_elevs,
+                                    elev_tile,
+                                    elev_hash,
+                                    Some(e),
+                                );
+                                frame_elevs
+                                    .get(&elev_tile)
+                                    .map(|(_, arc)| Arc::clone(arc))
+                                    .or_else(|| Some(Arc::new(e.clone())))
+                            } else {
+                                let arc = Arc::new(e.clone());
+                                frame_elevs
+                                    .entry(leaf)
+                                    .or_insert_with(|| (elev_hash, Arc::clone(&arc)));
+                                Some(arc)
+                            }
+                        } else {
+                            None
+                        };
+
+                        if elev_arc.is_none() {
+                            any_missing_elev = true;
+                            self.last_build_debug.missing_elevation_tiles += 1;
+                        } else if is_exact {
+                            self.last_build_debug.exact_elevation_tiles += 1;
+                        } else {
+                            if elev_tile.level < leaf.level {
+                                any_coarse_elev = true;
+                            }
+                            self.last_build_debug.fallback_elevation_tiles += 1;
+                        }
+
                         working_elevs.insert(
                             leaf,
                             ResolvedLeafElev {
-                                elev_tile: leaf,
-                                is_exact: true,
-                                is_synthesized: false,
-                                elev_err: false,
-                                elev: None,
-                                elev_hash: 0,
+                                elev_tile,
+                                is_exact,
+                                is_synthesized,
+                                elev_err,
+                                elev: elev_arc,
+                                elev_hash,
                             },
                         );
-                        continue;
-                    }
-                    let elev_lookup = self.resolve_elevation_or_ancestor(leaf, true, source);
-                    let elev_err = elev_lookup.is_err();
-                    let (mut elev_opt, mut elev_tile) = elev_lookup.unwrap_or((None, leaf));
-                    let exact_level = leaf.level.min(15);
-                    let mut is_exact = elev_opt.is_some() && elev_tile.level >= exact_level;
-                    let mut is_synthesized = false;
-
-                    // Zoom-out fast path: if exact DEM isn't loaded yet but all 4 child DEMs are
-                    // already cached, downsample them directly instead of dropping to coarse/flat.
-                    if !is_exact && !is_flat_2d {
-                        if let Some(down) = Self::downsample_cached_children(leaf, grid, source) {
-                            elev_opt = Some(down);
-                            elev_tile = leaf;
-                            is_exact = true;
-                            is_synthesized = true;
-                        }
                     }
 
-                    let elev_hash = hash_elevation_64(elev_opt.as_ref());
-                    let elev_arc = if let Some(ref e) = elev_opt {
-                        if !is_synthesized {
-                            record_frame_elevation(
-                                &mut self.cached_elev_arcs,
-                                &mut frame_elevs,
-                                elev_tile,
-                                elev_hash,
-                                Some(e),
-                            );
-                            frame_elevs
-                                .get(&elev_tile)
-                                .map(|(_, arc)| Arc::clone(arc))
-                                .or_else(|| Some(Arc::new(e.clone())))
-                        } else {
-                            let arc = Arc::new(e.clone());
-                            frame_elevs
-                                .entry(leaf)
-                                .or_insert_with(|| (elev_hash, Arc::clone(&arc)));
-                            Some(arc)
+                    // Pass 2: seamlessly adapt unloaded tiles (and coarse-ancestor edges bordering
+                    // finer neighbors) to surrounding loaded heightmaps via Coons-patch interpolation,
+                    // making exposed cliff gaps / undermap holes impossible while DEMs stream in.
+                    if !is_flat_2d && (any_missing_elev || any_coarse_elev) {
+                        let src_ro: &dyn TileSource = &*source;
+                        let mut peek_cache: HashMap<TileKey, Option<Arc<TileElevation>>> =
+                            HashMap::new();
+                        let unique_leaves: Vec<TileKey> = working_elevs.keys().copied().collect();
+
+                        // Pass 2A: up to 2 wave passes synthesize completely unloaded tiles from loaded
+                        // cardinal edges & diagonal corners (wave 1 bridges multi-tile missing clusters).
+                        if any_missing_elev {
+                            for wave in 0..2u8 {
+                                let allow_synth = wave > 0;
+                                let mut updates: Vec<(TileKey, Arc<TileElevation>, u64)> =
+                                    Vec::new();
+                                for &leaf in &unique_leaves {
+                                    if leaf.level == 0 {
+                                        continue;
+                                    }
+                                    let needs_synth = working_elevs
+                                        .get(&leaf)
+                                        .is_some_and(|w| !w.is_exact && w.elev.is_none());
+                                    if !needs_synth {
+                                        continue;
+                                    }
+                                    let edges = sample_neighbor_edges_for_leaf(
+                                        leaf,
+                                        grid,
+                                        0,
+                                        allow_synth,
+                                        true,
+                                        None,
+                                        &working_elevs,
+                                        &mut peek_cache,
+                                        &self.cached_elev_arcs,
+                                        src_ro,
+                                    );
+                                    if let Some(synth) =
+                                        synthesize_elevation_from_neighbors(grid, &edges)
+                                    {
+                                        let h = hash_elevation_64(Some(&synth));
+                                        updates.push((leaf, Arc::new(synth), h));
+                                    }
+                                }
+                                if updates.is_empty() {
+                                    break;
+                                }
+                                for (leaf, arc, h) in updates {
+                                    frame_elevs
+                                        .entry(leaf)
+                                        .or_insert_with(|| (h, Arc::clone(&arc)));
+                                    if let Some(entry) = working_elevs.get_mut(&leaf) {
+                                        entry.elev_tile = leaf;
+                                        entry.is_synthesized = true;
+                                        entry.elev = Some(arc);
+                                        entry.elev_hash = h;
+                                    }
+                                }
+                            }
+
+                            // Pass 2C safety net: if an isolated tile still has zero touching neighbors
+                            // while other tiles in the same frame have elevation loaded (or focus ground
+                            // height is known), lift it smoothly to the regional mean instead of 0.0 m.
+                            let still_missing: Vec<TileKey> = unique_leaves
+                                .iter()
+                                .copied()
+                                .filter(|k| {
+                                    working_elevs
+                                        .get(k)
+                                        .is_some_and(|w| !w.is_exact && w.elev.is_none())
+                                })
+                                .collect();
+                            if !still_missing.is_empty() {
+                                let mut sum_m = 0.0f64;
+                                let mut cnt = 0u64;
+                                for entry in working_elevs.values() {
+                                    if let Some(ref e) = entry.elev {
+                                        let avg = e.average_elevation_m();
+                                        if avg.is_finite() {
+                                            sum_m += avg;
+                                            cnt += 1;
+                                        }
+                                    }
+                                }
+                                let fallback_h = if cnt > 0 {
+                                    Some((sum_m / cnt as f64) as f32)
+                                } else if ground_elev_focus.is_finite()
+                                    && ground_elev_focus.abs() > 1.0
+                                {
+                                    Some(ground_elev_focus as f32)
+                                } else {
+                                    None
+                                };
+                                if let Some(fh) = fallback_h {
+                                    let flat_elev = TileElevation {
+                                        width: 2,
+                                        height: 2,
+                                        heights_m: vec![fh; 4],
+                                    };
+                                    let h = hash_elevation_64(Some(&flat_elev));
+                                    let arc = Arc::new(flat_elev);
+                                    for leaf in still_missing {
+                                        frame_elevs
+                                            .entry(leaf)
+                                            .or_insert_with(|| (h, Arc::clone(&arc)));
+                                        if let Some(entry) = working_elevs.get_mut(&leaf) {
+                                            entry.elev_tile = leaf;
+                                            entry.is_synthesized = true;
+                                            entry.elev = Some(Arc::clone(&arc));
+                                            entry.elev_hash = h;
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    } else {
-                        None
-                    };
 
-                    if elev_arc.is_none() {
-                        any_missing_elev = true;
-                        self.last_build_debug.missing_elevation_tiles += 1;
-                    } else if is_exact {
-                        self.last_build_debug.exact_elevation_tiles += 1;
-                    } else {
-                        if elev_tile.level < leaf.level {
-                            any_coarse_elev = true;
-                        }
-                        self.last_build_debug.fallback_elevation_tiles += 1;
-                    }
-
-                    working_elevs.insert(
-                        leaf,
-                        ResolvedLeafElev {
-                            elev_tile,
-                            is_exact,
-                            is_synthesized,
-                            elev_err,
-                            elev: elev_arc,
-                            elev_hash,
-                        },
-                    );
-                }
-
-                // Pass 2: seamlessly adapt unloaded tiles (and coarse-ancestor edges bordering
-                // finer neighbors) to surrounding loaded heightmaps via Coons-patch interpolation,
-                // making exposed cliff gaps / undermap holes impossible while DEMs stream in.
-                if !is_flat_2d && (any_missing_elev || any_coarse_elev) {
-                    let src_ro: &dyn TileSource = &*source;
-                    let mut peek_cache: HashMap<TileKey, Option<Arc<TileElevation>>> =
-                        HashMap::new();
-                    let unique_leaves: Vec<TileKey> = working_elevs.keys().copied().collect();
-
-                    // Pass 2A: up to 2 wave passes synthesize completely unloaded tiles from loaded
-                    // cardinal edges & diagonal corners (wave 1 bridges multi-tile missing clusters).
-                    if any_missing_elev {
-                        for wave in 0..2u8 {
-                            let allow_synth = wave > 0;
-                            let mut updates: Vec<(TileKey, Arc<TileElevation>, u64)> = Vec::new();
+                        // Pass 2B: stitch coarse-ancestor tiles along any edge shared with a strictly
+                        // finer loaded neighbor so LOD/download borders stay 0.0 m watertight while
+                        // keeping 100% of the ancestor's interior terrain relief.
+                        if any_coarse_elev {
+                            let mut stitched_updates: Vec<(TileKey, Arc<TileElevation>, u64)> =
+                                Vec::new();
                             for &leaf in &unique_leaves {
                                 if leaf.level == 0 {
                                     continue;
                                 }
-                                let needs_synth = working_elevs
-                                    .get(&leaf)
-                                    .is_some_and(|w| !w.is_exact && w.elev.is_none());
-                                if !needs_synth {
+                                let Some(entry) = working_elevs.get(&leaf) else {
+                                    continue;
+                                };
+                                if entry.is_exact || entry.elev_tile.level >= leaf.level {
                                     continue;
                                 }
+                                let Some(ref base_arc) = entry.elev else {
+                                    continue;
+                                };
+                                let uv_rect = tile_sub_uv_in_ancestor(leaf, entry.elev_tile);
+                                let min_finer = entry.elev_tile.level.saturating_add(1);
                                 let edges = sample_neighbor_edges_for_leaf(
                                     leaf,
                                     grid,
-                                    0,
-                                    allow_synth,
-                                    true,
-                                    None,
+                                    min_finer,
+                                    false,
+                                    false,
+                                    Some((base_arc.as_ref(), uv_rect)),
                                     &working_elevs,
                                     &mut peek_cache,
                                     &self.cached_elev_arcs,
                                     src_ro,
                                 );
-                                if let Some(synth) = synthesize_elevation_from_neighbors(grid, &edges)
-                                {
-                                    let h = hash_elevation_64(Some(&synth));
-                                    updates.push((leaf, Arc::new(synth), h));
+                                if edges.has_any_edge() {
+                                    let stitched = stitch_elevation_with_neighbors(
+                                        base_arc.as_ref(),
+                                        uv_rect,
+                                        grid,
+                                        &edges,
+                                    );
+                                    let h = hash_elevation_64(Some(&stitched));
+                                    stitched_updates.push((leaf, Arc::new(stitched), h));
                                 }
                             }
-                            if updates.is_empty() {
-                                break;
-                            }
-                            for (leaf, arc, h) in updates {
-                                frame_elevs
-                                    .entry(leaf)
-                                    .or_insert_with(|| (h, Arc::clone(&arc)));
+                            for (leaf, arc, h) in stitched_updates {
+                                frame_elevs.insert(leaf, (h, Arc::clone(&arc)));
                                 if let Some(entry) = working_elevs.get_mut(&leaf) {
                                     entry.elev_tile = leaf;
                                     entry.is_synthesized = true;
@@ -2639,164 +3028,64 @@ impl RetainedTerrainBuilder {
                                 }
                             }
                         }
-
-                        // Pass 2C safety net: if an isolated tile still has zero touching neighbors
-                        // while other tiles in the same frame have elevation loaded (or focus ground
-                        // height is known), lift it smoothly to the regional mean instead of 0.0 m.
-                        let still_missing: Vec<TileKey> = unique_leaves
-                            .iter()
-                            .copied()
-                            .filter(|k| {
-                                working_elevs
-                                    .get(k)
-                                    .is_some_and(|w| !w.is_exact && w.elev.is_none())
-                            })
-                            .collect();
-                        if !still_missing.is_empty() {
-                            let mut sum_m = 0.0f64;
-                            let mut cnt = 0u64;
-                            for entry in working_elevs.values() {
-                                if let Some(ref e) = entry.elev {
-                                    let avg = e.average_elevation_m();
-                                    if avg.is_finite() {
-                                        sum_m += avg;
-                                        cnt += 1;
-                                    }
-                                }
-                            }
-                            let fallback_h = if cnt > 0 {
-                                Some((sum_m / cnt as f64) as f32)
-                            } else if ground_elev_focus.is_finite() && ground_elev_focus.abs() > 1.0
-                            {
-                                Some(ground_elev_focus as f32)
-                            } else {
-                                None
-                            };
-                            if let Some(fh) = fallback_h {
-                                let flat_elev = TileElevation {
-                                    width: 2,
-                                    height: 2,
-                                    heights_m: vec![fh; 4],
-                                };
-                                let h = hash_elevation_64(Some(&flat_elev));
-                                let arc = Arc::new(flat_elev);
-                                for leaf in still_missing {
-                                    frame_elevs
-                                        .entry(leaf)
-                                        .or_insert_with(|| (h, Arc::clone(&arc)));
-                                    if let Some(entry) = working_elevs.get_mut(&leaf) {
-                                        entry.elev_tile = leaf;
-                                        entry.is_synthesized = true;
-                                        entry.elev = Some(Arc::clone(&arc));
-                                        entry.elev_hash = h;
-                                    }
-                                }
-                            }
-                        }
                     }
 
-                    // Pass 2B: stitch coarse-ancestor tiles along any edge shared with a strictly
-                    // finer loaded neighbor so LOD/download borders stay 0.0 m watertight while
-                    // keeping 100% of the ancestor's interior terrain relief.
-                    if any_coarse_elev {
-                        let mut stitched_updates: Vec<(TileKey, Arc<TileElevation>, u64)> =
-                            Vec::new();
-                        for &leaf in &unique_leaves {
-                            if leaf.level == 0 {
-                                continue;
-                            }
-                            let Some(entry) = working_elevs.get(&leaf) else {
+                    // Pass 2D: dynamic smooth 250 ms ease-out DEM morph-in whenever a visible tile
+                    // upgrades from flat/synthesized/coarse elevation to a newly arrived finer DEM.
+                    if !is_flat_2d && input.elevation_enabled {
+                        let now = Instant::now();
+                        let mut visible_set: HashSet<TileKey> =
+                            HashSet::with_capacity(working_elevs.len());
+                        let mut morphing_leaves: HashSet<TileKey> = HashSet::new();
+                        let unique_leaves: Vec<TileKey> = working_elevs.keys().copied().collect();
+
+                        for leaf in unique_leaves {
+                            visible_set.insert(leaf);
+                            let Some(entry) = working_elevs.get(&leaf).cloned() else {
                                 continue;
                             };
-                            if entry.is_exact || entry.elev_tile.level >= leaf.level {
-                                continue;
-                            }
-                            let Some(ref base_arc) = entry.elev else {
-                                continue;
-                            };
-                            let uv_rect = tile_sub_uv_in_ancestor(leaf, entry.elev_tile);
-                            let min_finer = entry.elev_tile.level.saturating_add(1);
-                            let edges = sample_neighbor_edges_for_leaf(
-                                leaf,
-                                grid,
-                                min_finer,
-                                false,
-                                false,
-                                Some((base_arc.as_ref(), uv_rect)),
-                                &working_elevs,
-                                &mut peek_cache,
-                                &self.cached_elev_arcs,
-                                src_ro,
-                            );
-                            if edges.has_any_edge() {
-                                let stitched = stitch_elevation_with_neighbors(
-                                    base_arc.as_ref(),
-                                    uv_rect,
-                                    grid,
-                                    &edges,
-                                );
-                                let h = hash_elevation_64(Some(&stitched));
-                                stitched_updates.push((leaf, Arc::new(stitched), h));
-                            }
-                        }
-                        for (leaf, arc, h) in stitched_updates {
-                            frame_elevs.insert(leaf, (h, Arc::clone(&arc)));
-                            if let Some(entry) = working_elevs.get_mut(&leaf) {
-                                entry.elev_tile = leaf;
-                                entry.is_synthesized = true;
-                                entry.elev = Some(arc);
-                                entry.elev_hash = h;
-                            }
-                        }
-                    }
-                }
+                            let cur_grid = grid.max(2);
 
-                // Pass 2D: dynamic smooth 250 ms ease-out DEM morph-in whenever a visible tile
-                // upgrades from flat/synthesized/coarse elevation to a newly arrived finer DEM.
-                if !is_flat_2d && input.elevation_enabled {
-                    let now = Instant::now();
-                    let mut visible_set: HashSet<TileKey> =
-                        HashSet::with_capacity(working_elevs.len());
-                    let mut morphing_leaves: HashSet<TileKey> = HashSet::new();
-                    let unique_leaves: Vec<TileKey> = working_elevs.keys().copied().collect();
-
-                    for leaf in unique_leaves {
-                        visible_set.insert(leaf);
-                        let Some(entry) = working_elevs.get(&leaf).cloned() else {
-                            continue;
-                        };
-                        let cur_grid = grid.max(2);
-
-                        // Trigger or retarget a smooth morph if this leaf was previously drawn
-                        // with coarser / missing / synthesized elevation and just upgraded.
-                        if let Some(prev) = self.last_leaf_elevs.get(&leaf) {
-                            let upgraded = entry.elev_hash != prev.elev_hash
-                                && ((prev.elev_hash == 0 && entry.elev_hash != 0)
-                                    || (prev.is_synthesized && !entry.is_synthesized)
-                                    || (!prev.is_exact && entry.is_exact)
-                                    || (entry.elev_tile.level > prev.elev_tile.level));
-                            if upgraded {
-                                let already_targeting = self
-                                    .tile_elev_morph
-                                    .get(&leaf)
-                                    .is_some_and(|m| m.target_hash == entry.elev_hash && m.grid == cur_grid);
-                                if !already_targeting {
-                                    // If another morph was mid-flight, start from its current
-                                    // interpolated heights so stacked upgrades never pop.
-                                    let prev_grid = if let Some(active) = self.tile_elev_morph.get(&leaf) {
-                                        if active.grid == cur_grid {
-                                            let raw_t = (now
-                                                .saturating_duration_since(active.started_at)
-                                                .as_secs_f32()
-                                                / DEM_MORPH_DURATION.as_secs_f32())
-                                            .clamp(0.0, 1.0);
-                                            let ease = 1.0 - (1.0 - raw_t).powi(3);
-                                            active
-                                                .prev_grid
-                                                .iter()
-                                                .zip(active.target_grid.iter())
-                                                .map(|(&p, &q)| p + (q - p) * ease)
-                                                .collect()
+                            // Trigger or retarget a smooth morph if this leaf was previously drawn
+                            // with coarser / missing / synthesized elevation and just upgraded.
+                            if let Some(prev) = self.last_leaf_elevs.get(&leaf) {
+                                let upgraded = entry.elev_hash != prev.elev_hash
+                                    && ((prev.elev_hash == 0 && entry.elev_hash != 0)
+                                        || (prev.is_synthesized && !entry.is_synthesized)
+                                        || (!prev.is_exact && entry.is_exact)
+                                        || (entry.elev_tile.level > prev.elev_tile.level));
+                                if upgraded {
+                                    let already_targeting =
+                                        self.tile_elev_morph.get(&leaf).is_some_and(|m| {
+                                            m.target_hash == entry.elev_hash && m.grid == cur_grid
+                                        });
+                                    if !already_targeting {
+                                        // If another morph was mid-flight, start from its current
+                                        // interpolated heights so stacked upgrades never pop.
+                                        let prev_grid = if let Some(active) =
+                                            self.tile_elev_morph.get(&leaf)
+                                        {
+                                            if active.grid == cur_grid {
+                                                let raw_t = (now
+                                                    .saturating_duration_since(active.started_at)
+                                                    .as_secs_f32()
+                                                    / DEM_MORPH_DURATION.as_secs_f32())
+                                                .clamp(0.0, 1.0);
+                                                let ease = 1.0 - (1.0 - raw_t).powi(3);
+                                                active
+                                                    .prev_grid
+                                                    .iter()
+                                                    .zip(active.target_grid.iter())
+                                                    .map(|(&p, &q)| p + (q - p) * ease)
+                                                    .collect()
+                                            } else {
+                                                sample_leaf_elev_grid(
+                                                    leaf,
+                                                    prev.elev_tile,
+                                                    prev.elev.as_deref(),
+                                                    cur_grid,
+                                                )
+                                            }
                                         } else {
                                             sample_leaf_elev_grid(
                                                 leaf,
@@ -2804,438 +3093,449 @@ impl RetainedTerrainBuilder {
                                                 prev.elev.as_deref(),
                                                 cur_grid,
                                             )
-                                        }
-                                    } else {
-                                        sample_leaf_elev_grid(
+                                        };
+                                        let target_grid = sample_leaf_elev_grid(
                                             leaf,
-                                            prev.elev_tile,
-                                            prev.elev.as_deref(),
+                                            entry.elev_tile,
+                                            entry.elev.as_deref(),
                                             cur_grid,
-                                        )
-                                    };
-                                    let target_grid = sample_leaf_elev_grid(
-                                        leaf,
-                                        entry.elev_tile,
-                                        entry.elev.as_deref(),
-                                        cur_grid,
-                                    );
-                                    if max_abs_elev_delta_m(&prev_grid, &target_grid)
-                                        > DEM_MORPH_MIN_DELTA_M
-                                    {
-                                        self.tile_elev_morph.insert(
-                                            leaf,
-                                            TileElevMorphState {
-                                                prev_grid,
-                                                target_grid,
-                                                grid: cur_grid,
-                                                target_hash: entry.elev_hash,
-                                                started_at: now,
-                                            },
                                         );
-                                    } else {
-                                        self.tile_elev_morph.remove(&leaf);
+                                        if max_abs_elev_delta_m(&prev_grid, &target_grid)
+                                            > DEM_MORPH_MIN_DELTA_M
+                                        {
+                                            self.tile_elev_morph.insert(
+                                                leaf,
+                                                TileElevMorphState {
+                                                    prev_grid,
+                                                    target_grid,
+                                                    grid: cur_grid,
+                                                    target_hash: entry.elev_hash,
+                                                    started_at: now,
+                                                },
+                                            );
+                                        } else {
+                                            self.tile_elev_morph.remove(&leaf);
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        // Evaluate active morph if present.
-                        let mut finished = false;
-                        if let Some(morph_state) = self.tile_elev_morph.get(&leaf) {
-                            if morph_state.target_hash != entry.elev_hash
-                                || morph_state.grid != cur_grid
-                            {
-                                finished = true;
-                            } else {
-                                let raw_t = (now
-                                    .saturating_duration_since(morph_state.started_at)
-                                    .as_secs_f32()
-                                    / DEM_MORPH_DURATION.as_secs_f32())
-                                .clamp(0.0, 1.0);
-                                if raw_t >= 1.0 {
+                            // Evaluate active morph if present.
+                            let mut finished = false;
+                            if let Some(morph_state) = self.tile_elev_morph.get(&leaf) {
+                                if morph_state.target_hash != entry.elev_hash
+                                    || morph_state.grid != cur_grid
+                                {
                                     finished = true;
                                 } else {
-                                    let ease = 1.0 - (1.0 - raw_t).powi(3);
-                                    let q_alpha = (ease * DEM_MORPH_QUANT_STEPS).round()
-                                        / DEM_MORPH_QUANT_STEPS;
-                                    let blended = blend_elev_grids(
-                                        &morph_state.prev_grid,
-                                        &morph_state.target_grid,
-                                        cur_grid,
-                                        q_alpha,
-                                    );
-                                    let h = hash_elevation_64(Some(&blended));
-                                    let arc = Arc::new(blended);
-                                    frame_elevs.insert(leaf, (h, Arc::clone(&arc)));
-                                    if let Some(w) = working_elevs.get_mut(&leaf) {
-                                        w.elev_tile = leaf;
-                                        w.elev = Some(arc);
-                                        w.elev_hash = h;
+                                    let raw_t = (now
+                                        .saturating_duration_since(morph_state.started_at)
+                                        .as_secs_f32()
+                                        / DEM_MORPH_DURATION.as_secs_f32())
+                                    .clamp(0.0, 1.0);
+                                    if raw_t >= 1.0 {
+                                        finished = true;
+                                    } else {
+                                        let ease = 1.0 - (1.0 - raw_t).powi(3);
+                                        let q_alpha = (ease * DEM_MORPH_QUANT_STEPS).round()
+                                            / DEM_MORPH_QUANT_STEPS;
+                                        let blended = blend_elev_grids(
+                                            &morph_state.prev_grid,
+                                            &morph_state.target_grid,
+                                            cur_grid,
+                                            q_alpha,
+                                        );
+                                        let h = hash_elevation_64(Some(&blended));
+                                        let arc = Arc::new(blended);
+                                        frame_elevs.insert(leaf, (h, Arc::clone(&arc)));
+                                        if let Some(w) = working_elevs.get_mut(&leaf) {
+                                            w.elev_tile = leaf;
+                                            w.elev = Some(arc);
+                                            w.elev_hash = h;
+                                        }
+                                        morphing_leaves.insert(leaf);
                                     }
-                                    morphing_leaves.insert(leaf);
                                 }
                             }
-                        }
-                        if finished {
-                            self.tile_elev_morph.remove(&leaf);
-                        }
-                        if !morphing_leaves.contains(&leaf) {
-                            self.last_leaf_elevs.insert(
-                                leaf,
-                                LastResolvedLeafElev {
-                                    elev_tile: entry.elev_tile,
-                                    elev_hash: entry.elev_hash,
-                                    elev: entry.elev,
-                                    is_exact: entry.is_exact,
-                                    is_synthesized: entry.is_synthesized,
-                                    last_used_frame: self.frame_counter,
-                                },
-                            );
-                        }
-                    }
-
-                    // Keep morphing tiles watertight along shared borders.
-                    if !morphing_leaves.is_empty() {
-                        reconcile_same_level_morph_borders(
-                            &mut working_elevs,
-                            &morphing_leaves,
-                            grid.max(2),
-                        );
-                        for &leaf in &morphing_leaves {
-                            if let Some(w) = working_elevs.get(&leaf) {
-                                if let Some(ref arc) = w.elev {
-                                    frame_elevs.insert(leaf, (w.elev_hash, Arc::clone(arc)));
-                                }
+                            if finished {
+                                self.tile_elev_morph.remove(&leaf);
                             }
-                        }
-                    }
-
-                    // Prune off-screen morph states and bound history map size.
-                    self.tile_elev_morph.retain(|k, _| visible_set.contains(k));
-                    if self.last_leaf_elevs.len() > 512 {
-                        let cutoff = self.frame_counter.saturating_sub(120);
-                        self.last_leaf_elevs
-                            .retain(|k, v| visible_set.contains(k) || v.last_used_frame >= cutoff);
-                    }
-                } else {
-                    self.tile_elev_morph.clear();
-                    if !input.elevation_enabled {
-                        self.last_leaf_elevs.clear();
-                    }
-                }
-
-                let mut emitted_ancestors = HashSet::new();
-                for ((leaf, wrap_x), (leaf_want_night, leaf_elev_enabled)) in
-                    leaf_items.into_iter().zip(leaf_flags.into_iter())
-                {
-                    visible_leaves.push(leaf);
-                    let resolved = working_elevs.get(&leaf);
-                    let elev_err = resolved.is_some_and(|r| r.elev_err);
-                    let elev_tile = resolved.map(|r| r.elev_tile).unwrap_or(leaf);
-                    let elev = resolved.and_then(|r| r.elev.as_deref());
-                    let elev_hash = resolved.map(|r| r.elev_hash).unwrap_or(0);
-                    let key_id = TileKeyId::quadtree(leaf.level, leaf.x, leaf.y);
-
-                    let use_ancestor_mesh = !is_flat_2d
-                        && allow_ancestor_mesh_fallback
-                        && elev_err
-                        && elev.is_none()
-                        && !self
-                            .meshes
-                            .get(&(key_id, grid, with_skirts))
-                            .is_some_and(|c| {
-                                c.elev_tile == elev_tile
-                                    && c.elev_hash == elev_hash
-                                    && c.morph_sig == morph_sig
-                            })
-                        && has_resident_ancestor(&self.meshes, leaf, grid, with_skirts, morph_sig);
-
-                    if use_ancestor_mesh {
-                        if let Some((anc_key, anc_mesh)) =
-                            find_resident_ancestor(&self.meshes, leaf, grid, with_skirts, morph_sig)
-                        {
-                            stats.ancestor_fallbacks += 1;
-                            let anc_id = anc_mesh.key;
-                            if emitted_ancestors.insert(anc_id) {
-                                if seen_mesh_keys.insert(anc_id) {
-                                    meshes_out.push(Arc::clone(&anc_mesh));
-                                }
-                                let anc_bounds = match input.tile_projection {
-                                    TileProjection::WebMercator => tile_bounds_mercator(anc_key),
-                                    TileProjection::Geographic4326 => tile_bounds(anc_key),
-                                };
-                                self.emit_tile_instance(
-                                    anc_key,
-                                    anc_key,
-                                    anc_id,
-                                    anc_mesh.revision,
-                                    anc_mesh.center_ecef,
-                                    anc_bounds,
-                                    leaf_want_night,
-                                    leaf_elev_enabled,
-                                    is_flat_2d || ll.map_2d_morph >= 0.99,
-                                    fallback_tint,
-                                    source,
-                                    input.max_tile_level,
-                                    &mut stats,
-                                    &mut textures_out,
-                                    &mut seen_tex_ids,
-                                    &mut loaded_imagery,
-                                    &mut instances_out,
-                                    &mut emitted_meta,
+                            if !morphing_leaves.contains(&leaf) {
+                                self.last_leaf_elevs.insert(
+                                    leaf,
+                                    LastResolvedLeafElev {
+                                        elev_tile: entry.elev_tile,
+                                        elev_hash: entry.elev_hash,
+                                        elev: entry.elev,
+                                        is_exact: entry.is_exact,
+                                        is_synthesized: entry.is_synthesized,
+                                        last_used_frame: self.frame_counter,
+                                    },
                                 );
                             }
-                            continue;
                         }
-                    }
 
-                    let bounds = match input.tile_projection {
-                        TileProjection::WebMercator => tile_bounds_mercator(leaf),
-                        TileProjection::Geographic4326 => tile_bounds(leaf),
-                    };
-                    let is_tile_2d_unlit = is_flat_2d || ll.map_2d_morph >= 0.99;
-                    let eye_alt_m =
-                        (input.camera.altitude_m() - ground_elev_focus.max(0.0)).max(1.0);
-                    let leaf_grid = Self::close_ground_leaf_grid(
-                        grid,
-                        is_flat_2d,
-                        eff_elev_enabled,
-                        eye_alt_m,
-                        cam_eye_ecef,
-                        cam_forward_ecef,
-                        input.camera.focus.lat_deg,
-                        input.camera.focus.lon_deg,
-                        bounds,
-                    );
-                    let mesh = self.ensure_tile_mesh(
-                        leaf,
-                        key_id,
-                        bounds,
-                        leaf_grid,
-                        with_skirts,
-                        elev,
-                        elev_tile,
-                        elev_hash,
-                        morph,
-                        morph_sig,
-                        &mut stats,
-                    );
+                        // Keep morphing tiles watertight along shared borders.
+                        if !morphing_leaves.is_empty() {
+                            reconcile_same_level_morph_borders(
+                                &mut working_elevs,
+                                &morphing_leaves,
+                                grid.max(2),
+                            );
+                            for &leaf in &morphing_leaves {
+                                if let Some(w) = working_elevs.get(&leaf) {
+                                    if let Some(ref arc) = w.elev {
+                                        frame_elevs.insert(leaf, (w.elev_hash, Arc::clone(arc)));
+                                    }
+                                }
+                            }
+                        }
 
-                    if seen_mesh_keys.insert(mesh.key) {
-                        meshes_out.push(Arc::clone(&mesh));
-                    }
-                    let center_ecef = if wrap_x == 0 {
-                        mesh.center_ecef
+                        // Prune off-screen morph states and bound history map size.
+                        self.tile_elev_morph.retain(|k, _| visible_set.contains(k));
+                        if self.last_leaf_elevs.len() > 512 {
+                            let cutoff = self.frame_counter.saturating_sub(120);
+                            self.last_leaf_elevs.retain(|k, v| {
+                                visible_set.contains(k) || v.last_used_frame >= cutoff
+                            });
+                        }
                     } else {
-                        let shift_m = (wrap_x as f64) * world_circ;
-                        [
-                            mesh.center_ecef[0] + focus_east.x * shift_m,
-                            mesh.center_ecef[1] + focus_east.y * shift_m,
-                            mesh.center_ecef[2] + focus_east.z * shift_m,
-                        ]
-                    };
-                    self.emit_tile_instance(
-                        leaf,
-                        leaf,
-                        mesh.key,
-                        mesh.revision,
-                        center_ecef,
-                        bounds,
-                        leaf_want_night,
-                        leaf_elev_enabled,
-                        is_tile_2d_unlit,
-                        fallback_tint,
-                        source,
-                        input.max_tile_level,
-                        &mut stats,
-                        &mut textures_out,
-                        &mut seen_tex_ids,
-                        &mut loaded_imagery,
-                        &mut instances_out,
-                        &mut emitted_meta,
-                    );
-                }
-            }
-            SurfaceMode::FlatPatches | SurfaceMode::SphericalGlobe => {
-                let morph = stabilized_morph_params(
-                    input.camera.focus,
-                    ll.map_2d_morph as f64,
-                    ll.map_2d_morph as f64,
-                    TileProjection::Geographic4326,
-                );
-                let morph_sig = mesh_morph_signature(morph);
-                let frustum = Frustum6::from_camera(
-                    &input.camera,
-                    input.viewport.width.max(1.0) as f64,
-                    input.viewport.height.max(1.0) as f64,
-                );
-                let mut patch_specs: Vec<(TileKey, PatchBounds, TileKeyId)> = Vec::new();
-                if effective_mode == SurfaceMode::SphericalGlobe {
-                    let level = level_for_altitude(input.camera.altitude_m(), 2);
-                    let per_axis = 1u32 << level;
-                    let lon_span = 360.0 / per_axis as f64;
-                    let lat_span = 180.0 / per_axis as f64;
-                    for y in 0..per_axis {
-                        let lat1 = 90.0 - y as f64 * lat_span;
-                        let lat0 = lat1 - lat_span;
-                        for x in 0..per_axis {
-                            let lon0 = -180.0 + x as f64 * lon_span;
-                            let lon1 = lon0 + lon_span;
-                            let key = TileKey::new(level, x, y);
-                            let bounds = PatchBounds {
-                                lon0,
-                                lon1,
-                                lat0,
-                                lat1,
-                            };
-                            patch_specs.push((key, bounds, TileKeyId::new(level, x, y, 2)));
+                        self.tile_elev_morph.clear();
+                        if !input.elevation_enabled {
+                            self.last_leaf_elevs.clear();
                         }
                     }
-                } else {
-                    let alt_m = input.camera.altitude_m();
-                    let span_deg = tile_patch_span_deg(&input.camera, input.patch_scale);
-                    let patches = surrounding_patches(input.camera.focus, span_deg);
-                    let level = level_for_altitude(alt_m, input.max_tile_level);
-                    for patch in patches {
-                        let tile = requested_tile(&patch);
-                        patch_specs.push((
-                            tile,
-                            patch.bounds,
-                            flat_patch_key_id(patch.bounds, level),
-                        ));
-                    }
-                }
 
-                let mut patch_flags: Vec<(bool, bool)> =
-                    vec![(false, input.elevation_enabled); patch_specs.len()];
-                if tile_hooks_active && !patch_specs.is_empty() {
-                    let mut ctxs: Vec<EarthTileBuildContext<'_>> = patch_specs
-                        .iter()
-                        .map(|&(tile, bounds, key_id)| EarthTileBuildContext {
-                            input,
-                            key: tile,
-                            key_id,
-                            bounds,
-                            want_night_tiles: false,
-                            elevation_enabled: input.elevation_enabled,
-                        })
-                        .collect();
-                    self.plugins.run_tile_begin_batch(&mut ctxs);
-                    for (dst, c) in patch_flags.iter_mut().zip(ctxs.iter()) {
-                        *dst = (c.want_night_tiles, c.elevation_enabled);
-                    }
-                }
-
-                for ((tile, bounds, key_id), (patch_want_night, patch_elev_enabled)) in
-                    patch_specs.into_iter().zip(patch_flags.into_iter())
-                {
-                    let (_, radius) = tile_bounding_sphere(tile);
-                    let mid_lat = (bounds.lat0 + bounds.lat1) * 0.5;
-                    let mid_lon = (bounds.lon0 + bounds.lon1) * 0.5;
-                    let patch_center: DVec3 = crate::geodesy::geodetic_to_ecef(
-                        crate::geodesy::Geodetic::new(mid_lat.clamp(-89.9, 89.9), mid_lon, 0.0),
-                    );
-                    if ll.map_2d_morph <= 0.05
-                        && !frustum.intersects_sphere(patch_center, radius.max(50_000.0) * 1.25)
+                    let mut emitted_ancestors = HashSet::new();
+                    for ((leaf, wrap_x), (leaf_want_night, leaf_elev_enabled)) in
+                        leaf_items.into_iter().zip(leaf_flags.into_iter())
                     {
-                        continue;
-                    }
-                    visible_leaves.push(tile);
+                        visible_leaves.push(leaf);
+                        let resolved = working_elevs.get(&leaf);
+                        let elev_err = resolved.is_some_and(|r| r.elev_err);
+                        let elev_tile = resolved.map(|r| r.elev_tile).unwrap_or(leaf);
+                        let elev = resolved.and_then(|r| r.elev.as_deref());
+                        let elev_hash = resolved.map(|r| r.elev_hash).unwrap_or(0);
+                        let key_id = TileKeyId::quadtree(leaf.level, leaf.x, leaf.y);
 
-                    let (elev_opt, elev_tile) = self
-                        .resolve_elevation_or_ancestor(tile, patch_elev_enabled, source)
-                        .unwrap_or((None, tile));
-                    let elev = elev_opt.as_ref();
-                    let elev_hash = hash_elevation_64(elev);
-                    record_frame_elevation(
-                        &mut self.cached_elev_arcs,
-                        &mut frame_elevs,
-                        elev_tile,
-                        elev_hash,
-                        elev,
-                    );
+                        let use_ancestor_mesh = !is_flat_2d
+                            && allow_ancestor_mesh_fallback
+                            && elev_err
+                            && elev.is_none()
+                            && !self
+                                .meshes
+                                .get(&(key_id, grid, with_skirts))
+                                .is_some_and(|c| {
+                                    c.elev_tile == elev_tile
+                                        && c.elev_hash == elev_hash
+                                        && c.morph_sig == morph_sig
+                                })
+                            && has_resident_ancestor(
+                                &self.meshes,
+                                leaf,
+                                grid,
+                                with_skirts,
+                                morph_sig,
+                            );
 
-                    let eye_alt_m =
-                        (input.camera.altitude_m() - ground_elev_focus.max(0.0)).max(1.0);
-                    let patch_grid = if effective_mode == SurfaceMode::FlatPatches {
-                        let up_ov = input
-                            .camera_up_ecef
-                            .map(|u| DVec3::new(u[0], u[1], u[2]));
-                        let placement = input.camera.placement_with_up(up_ov);
-                        let forward = placement.aim.sub(placement.eye).normalize();
-                        Self::close_ground_leaf_grid(
+                        if use_ancestor_mesh {
+                            if let Some((anc_key, anc_mesh)) = find_resident_ancestor(
+                                &self.meshes,
+                                leaf,
+                                grid,
+                                with_skirts,
+                                morph_sig,
+                            ) {
+                                stats.ancestor_fallbacks += 1;
+                                let anc_id = anc_mesh.key;
+                                if emitted_ancestors.insert(anc_id) {
+                                    if seen_mesh_keys.insert(anc_id) {
+                                        meshes_out.push(Arc::clone(&anc_mesh));
+                                    }
+                                    let anc_bounds = match input.tile_projection {
+                                        TileProjection::WebMercator => {
+                                            tile_bounds_mercator(anc_key)
+                                        }
+                                        TileProjection::Geographic4326 => tile_bounds(anc_key),
+                                    };
+                                    self.emit_tile_instance(
+                                        anc_key,
+                                        anc_key,
+                                        anc_id,
+                                        anc_mesh.revision,
+                                        anc_mesh.center_ecef,
+                                        anc_bounds,
+                                        leaf_want_night,
+                                        leaf_elev_enabled,
+                                        is_flat_2d || ll.map_2d_morph >= 0.99,
+                                        fallback_tint,
+                                        source,
+                                        input.max_tile_level,
+                                        &mut stats,
+                                        &mut textures_out,
+                                        &mut seen_tex_ids,
+                                        &mut loaded_imagery,
+                                        &mut instances_out,
+                                        &mut emitted_meta,
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+
+                        let bounds = match input.tile_projection {
+                            TileProjection::WebMercator => tile_bounds_mercator(leaf),
+                            TileProjection::Geographic4326 => tile_bounds(leaf),
+                        };
+                        let is_tile_2d_unlit = is_flat_2d || ll.map_2d_morph >= 0.99;
+                        let eye_alt_m =
+                            (input.camera.altitude_m() - ground_elev_focus.max(0.0)).max(1.0);
+                        let leaf_grid = Self::close_ground_leaf_grid(
                             grid,
-                            ll.map_2d_morph >= 0.95,
-                            patch_elev_enabled,
+                            is_flat_2d,
+                            eff_elev_enabled,
                             eye_alt_m,
-                            placement.eye,
-                            forward,
+                            cam_eye_ecef,
+                            cam_forward_ecef,
                             input.camera.focus.lat_deg,
                             input.camera.focus.lon_deg,
                             bounds,
-                        )
-                    } else {
-                        grid
-                    };
-                    let mesh = self.ensure_tile_mesh(
-                        tile,
-                        key_id,
-                        bounds,
-                        patch_grid,
-                        with_skirts,
-                        elev,
-                        elev_tile,
-                        elev_hash,
-                        morph,
-                        morph_sig,
-                        &mut stats,
-                    );
+                        );
+                        let mesh = self.ensure_tile_mesh(
+                            leaf,
+                            key_id,
+                            bounds,
+                            leaf_grid,
+                            with_skirts,
+                            elev,
+                            elev_tile,
+                            elev_hash,
+                            morph,
+                            morph_sig,
+                            &mut stats,
+                        );
 
-                    if seen_mesh_keys.insert(mesh.key) {
-                        meshes_out.push(Arc::clone(&mesh));
+                        if seen_mesh_keys.insert(mesh.key) {
+                            meshes_out.push(Arc::clone(&mesh));
+                        }
+                        let center_ecef = if wrap_x == 0 {
+                            mesh.center_ecef
+                        } else {
+                            let shift_m = (wrap_x as f64) * world_circ;
+                            [
+                                mesh.center_ecef[0] + focus_east.x * shift_m,
+                                mesh.center_ecef[1] + focus_east.y * shift_m,
+                                mesh.center_ecef[2] + focus_east.z * shift_m,
+                            ]
+                        };
+                        self.emit_tile_instance(
+                            leaf,
+                            leaf,
+                            mesh.key,
+                            mesh.revision,
+                            center_ecef,
+                            bounds,
+                            leaf_want_night,
+                            leaf_elev_enabled,
+                            is_tile_2d_unlit,
+                            fallback_tint,
+                            source,
+                            input.max_tile_level,
+                            &mut stats,
+                            &mut textures_out,
+                            &mut seen_tex_ids,
+                            &mut loaded_imagery,
+                            &mut instances_out,
+                            &mut emitted_meta,
+                        );
                     }
-                    self.emit_tile_instance(
-                        tile,
-                        tile,
-                        mesh.key,
-                        mesh.revision,
-                        mesh.center_ecef,
-                        bounds,
-                        patch_want_night,
-                        patch_elev_enabled,
-                        ll.map_2d_morph >= 0.99,
-                        fallback_tint,
-                        source,
-                        input.max_tile_level,
-                        &mut stats,
-                        &mut textures_out,
-                        &mut seen_tex_ids,
-                        &mut loaded_imagery,
-                        &mut instances_out,
-                        &mut emitted_meta,
-                    );
                 }
-            }
+                SurfaceMode::FlatPatches | SurfaceMode::SphericalGlobe => {
+                    let morph = stabilized_morph_params(
+                        input.camera.focus,
+                        ll.map_2d_morph as f64,
+                        ll.map_2d_morph as f64,
+                        TileProjection::Geographic4326,
+                    );
+                    let morph_sig = mesh_morph_signature(morph);
+                    let frustum = Frustum6::from_camera(
+                        &input.camera,
+                        input.viewport.width.max(1.0) as f64,
+                        input.viewport.height.max(1.0) as f64,
+                    );
+                    let mut patch_specs: Vec<(TileKey, PatchBounds, TileKeyId)> = Vec::new();
+                    if effective_mode == SurfaceMode::SphericalGlobe {
+                        let level = level_for_altitude(input.camera.altitude_m(), 2);
+                        let per_axis = 1u32 << level;
+                        let lon_span = 360.0 / per_axis as f64;
+                        let lat_span = 180.0 / per_axis as f64;
+                        for y in 0..per_axis {
+                            let lat1 = 90.0 - y as f64 * lat_span;
+                            let lat0 = lat1 - lat_span;
+                            for x in 0..per_axis {
+                                let lon0 = -180.0 + x as f64 * lon_span;
+                                let lon1 = lon0 + lon_span;
+                                let key = TileKey::new(level, x, y);
+                                let bounds = PatchBounds {
+                                    lon0,
+                                    lon1,
+                                    lat0,
+                                    lat1,
+                                };
+                                patch_specs.push((key, bounds, TileKeyId::new(level, x, y, 2)));
+                            }
+                        }
+                    } else {
+                        let alt_m = input.camera.altitude_m();
+                        let span_deg = tile_patch_span_deg(&input.camera, input.patch_scale);
+                        let patches = surrounding_patches(input.camera.focus, span_deg);
+                        let level = level_for_altitude(alt_m, input.max_tile_level);
+                        for patch in patches {
+                            let tile = requested_tile(&patch);
+                            patch_specs.push((
+                                tile,
+                                patch.bounds,
+                                flat_patch_key_id(patch.bounds, level),
+                            ));
+                        }
+                    }
+
+                    let mut patch_flags: Vec<(bool, bool)> =
+                        vec![(false, input.elevation_enabled); patch_specs.len()];
+                    if tile_hooks_active && !patch_specs.is_empty() {
+                        let mut ctxs: Vec<EarthTileBuildContext<'_>> = patch_specs
+                            .iter()
+                            .map(|&(tile, bounds, key_id)| EarthTileBuildContext {
+                                input,
+                                key: tile,
+                                key_id,
+                                bounds,
+                                want_night_tiles: false,
+                                elevation_enabled: input.elevation_enabled,
+                            })
+                            .collect();
+                        self.plugins.run_tile_begin_batch(&mut ctxs);
+                        for (dst, c) in patch_flags.iter_mut().zip(ctxs.iter()) {
+                            *dst = (c.want_night_tiles, c.elevation_enabled);
+                        }
+                    }
+
+                    for ((tile, bounds, key_id), (patch_want_night, patch_elev_enabled)) in
+                        patch_specs.into_iter().zip(patch_flags.into_iter())
+                    {
+                        let (_, radius) = tile_bounding_sphere(tile);
+                        let mid_lat = (bounds.lat0 + bounds.lat1) * 0.5;
+                        let mid_lon = (bounds.lon0 + bounds.lon1) * 0.5;
+                        let patch_center: DVec3 = crate::geodesy::geodetic_to_ecef(
+                            crate::geodesy::Geodetic::new(mid_lat.clamp(-89.9, 89.9), mid_lon, 0.0),
+                        );
+                        if ll.map_2d_morph <= 0.05
+                            && !frustum.intersects_sphere(patch_center, radius.max(50_000.0) * 1.25)
+                        {
+                            continue;
+                        }
+                        visible_leaves.push(tile);
+
+                        let (elev_opt, elev_tile) = self
+                            .resolve_elevation_or_ancestor(tile, patch_elev_enabled, source)
+                            .unwrap_or((None, tile));
+                        let elev = elev_opt.as_ref();
+                        let elev_hash = hash_elevation_64(elev);
+                        record_frame_elevation(
+                            &mut self.cached_elev_arcs,
+                            &mut frame_elevs,
+                            elev_tile,
+                            elev_hash,
+                            elev,
+                        );
+
+                        let eye_alt_m =
+                            (input.camera.altitude_m() - ground_elev_focus.max(0.0)).max(1.0);
+                        let patch_grid = if effective_mode == SurfaceMode::FlatPatches {
+                            let up_ov = input.camera_up_ecef.map(|u| DVec3::new(u[0], u[1], u[2]));
+                            let placement = input.camera.placement_with_up(up_ov);
+                            let forward = placement.aim.sub(placement.eye).normalize();
+                            Self::close_ground_leaf_grid(
+                                grid,
+                                ll.map_2d_morph >= 0.95,
+                                patch_elev_enabled,
+                                eye_alt_m,
+                                placement.eye,
+                                forward,
+                                input.camera.focus.lat_deg,
+                                input.camera.focus.lon_deg,
+                                bounds,
+                            )
+                        } else {
+                            grid
+                        };
+                        let mesh = self.ensure_tile_mesh(
+                            tile,
+                            key_id,
+                            bounds,
+                            patch_grid,
+                            with_skirts,
+                            elev,
+                            elev_tile,
+                            elev_hash,
+                            morph,
+                            morph_sig,
+                            &mut stats,
+                        );
+
+                        if seen_mesh_keys.insert(mesh.key) {
+                            meshes_out.push(Arc::clone(&mesh));
+                        }
+                        self.emit_tile_instance(
+                            tile,
+                            tile,
+                            mesh.key,
+                            mesh.revision,
+                            mesh.center_ecef,
+                            bounds,
+                            patch_want_night,
+                            patch_elev_enabled,
+                            ll.map_2d_morph >= 0.99,
+                            fallback_tint,
+                            source,
+                            input.max_tile_level,
+                            &mut stats,
+                            &mut textures_out,
+                            &mut seen_tex_ids,
+                            &mut loaded_imagery,
+                            &mut instances_out,
+                            &mut emitted_meta,
+                        );
+                    }
+                }
             }
         }
 
         source.end_frame();
+        std::mem::swap(
+            &mut self.prev_frame_leaf_imagery,
+            &mut self.cur_frame_leaf_imagery,
+        );
+        self.tile_imagery_crossfade
+            .retain(|k, _| self.prev_frame_leaf_imagery.contains_key(k));
         self.prune_lru_caches();
 
         // Mid-work Stage 5: per-tile instance & procedural texture injection.
         if tile_hooks_active && !instances_out.is_empty() {
             let ctxs: Vec<EarthTileBuildContext<'_>> = emitted_meta
                 .iter()
-                .map(|&(key, key_id, bounds, want_night_tiles, elevation_enabled)| {
-                    EarthTileBuildContext {
-                        input,
-                        key,
-                        key_id,
-                        bounds,
-                        want_night_tiles,
-                        elevation_enabled,
-                    }
-                })
+                .map(
+                    |&(key, key_id, bounds, want_night_tiles, elevation_enabled)| {
+                        EarthTileBuildContext {
+                            input,
+                            key,
+                            key_id,
+                            bounds,
+                            want_night_tiles,
+                            elevation_enabled,
+                        }
+                    },
+                )
                 .collect();
             let mut injector = EarthTextureInjector {
                 textures_out: &mut textures_out,
@@ -3293,10 +3593,7 @@ impl RetainedTerrainBuilder {
             let mut tiles: Vec<(TileKey, Arc<RetainedTileTexture>)> =
                 loaded_imagery.into_iter().collect();
             tiles.sort_by_key(|(k, _)| (std::cmp::Reverse(k.level), k.x, k.y));
-            let indexed = Arc::new(IndexedTileImagery::from_tiles(
-                input.tile_projection,
-                tiles,
-            ));
+            let indexed = Arc::new(IndexedTileImagery::from_tiles(input.tile_projection, tiles));
             self.surface_distance_store
                 .publish_imagery_if_changed(&indexed);
             Some(indexed)
@@ -3414,8 +3711,11 @@ impl RetainedTerrainBuilder {
                 weather_snapshot,
                 ground_snapshot: self.ground_snapshot.as_deref(),
             };
-            self.plugins
-                .run_particle_layers(&mut p_ctx, &mut particle_layers, &mut particle_textures);
+            self.plugins.run_particle_layers(
+                &mut p_ctx,
+                &mut particle_layers,
+                &mut particle_textures,
+            );
         }
 
         let ocean = if (self.include_ocean || sdf_updated)
@@ -3574,7 +3874,8 @@ impl RetainedTerrainBuilder {
         } else {
             0.0
         };
-        let skirt_depth = compute_adaptive_skirt_depth(bounds, elevation_range(elev)).max(min_skirt);
+        let skirt_depth =
+            compute_adaptive_skirt_depth(bounds, elevation_range(elev)).max(min_skirt);
         let mut built = build_tile_local_rtc_mesh_morphed(
             tile,
             bounds,
@@ -3967,8 +4268,7 @@ impl EarthTileWorker {
         let surface_distance_enabled = Arc::new(AtomicBool::new(false));
         let last_buildings_mesh = Arc::new(RwLock::new(None));
         let fetch_monitor = Arc::new(RwLock::new(source.fetch_monitor()));
-        let dynamic_mesh_id_base =
-            NEXT_BUILDER_DYN_MESH_ID_BLOCK.fetch_add(16, Ordering::Relaxed);
+        let dynamic_mesh_id_base = NEXT_BUILDER_DYN_MESH_ID_BLOCK.fetch_add(16, Ordering::Relaxed);
         let shared_bg = Arc::clone(&shared);
         let shared_env = Arc::clone(&shared);
         let completed_bg = Arc::clone(&completed_seq);
@@ -3997,8 +4297,14 @@ impl EarthTileWorker {
         });
         source.set_tile_ready_callback(Some(Arc::clone(&env_wakeup)));
         let tile_wakeup = Arc::clone(&env_wakeup);
-        let cloud_store = Arc::new(GlobalCloudMapStore::new(None, Some(Arc::clone(&env_wakeup))));
-        let satellite_store = Arc::new(SatelliteCatalogStore::new(None, Some(Arc::clone(&env_wakeup))));
+        let cloud_store = Arc::new(GlobalCloudMapStore::new(
+            None,
+            Some(Arc::clone(&env_wakeup)),
+        ));
+        let satellite_store = Arc::new(SatelliteCatalogStore::new(
+            None,
+            Some(Arc::clone(&env_wakeup)),
+        ));
         let skybox_store = Arc::new(SpaceSkyboxStore::new(Some(env_wakeup)));
         let sat_store_worker = Arc::clone(&satellite_store);
 
@@ -4037,10 +4343,11 @@ impl EarthTileWorker {
                         let (lock, cv) = &*shared_bg;
                         let mut guard = lock.lock().unwrap();
                         while guard.latest_input.is_none() && !guard.shutdown {
-                            if builder.has_active_elev_morphs() {
-                                let (g, wait_res) = cv
-                                    .wait_timeout(guard, Duration::from_millis(16))
-                                    .unwrap();
+                            if builder.has_active_elev_morphs()
+                                || builder.has_active_imagery_crossfades()
+                            {
+                                let (g, wait_res) =
+                                    cv.wait_timeout(guard, Duration::from_millis(16)).unwrap();
                                 guard = g;
                                 if wait_res.timed_out()
                                     && guard.latest_input.is_none()
@@ -4175,7 +4482,9 @@ impl EarthTileWorker {
     }
 
     #[inline]
-    pub(crate) fn surface_distance_field(&self) -> Option<crate::surface_field::SurfaceDistanceField> {
+    pub(crate) fn surface_distance_field(
+        &self,
+    ) -> Option<crate::surface_field::SurfaceDistanceField> {
         self.surface_distance_store
             .snapshot()
             .map(|s| s.field.clone())
@@ -4211,10 +4520,7 @@ impl EarthTileWorker {
     }
 
     pub(crate) fn last_buildings_mesh(&self) -> Option<RetainedDynamicMesh> {
-        self.last_buildings_mesh
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
+        self.last_buildings_mesh.read().ok().and_then(|g| g.clone())
     }
 
     /// Propagates a [`WeatherProvider`] update to the background tile worker's [`RetainedTerrainBuilder`].
@@ -4335,11 +4641,7 @@ impl EarthTileWorker {
             .lock()
             .map(|g| g.last_build_debug)
             .unwrap_or_default();
-        let monitor = self
-            .fetch_monitor
-            .read()
-            .ok()
-            .and_then(|g| g.clone());
+        let monitor = self.fetch_monitor.read().ok().and_then(|g| g.clone());
         let network = monitor.map(|m| m.snapshot(max_queued, max_recent));
         EarthFetchDebugSnapshot { terrain, network }
     }
@@ -4463,13 +4765,7 @@ impl EarthViewport {
         wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
         plugins: EarthPluginRegistry,
     ) -> Self {
-        Self::with_plugins_and_bootstrap(
-            input,
-            source,
-            wakeup,
-            plugins,
-            input.frame_zero_bootstrap,
-        )
+        Self::with_plugins_and_bootstrap(input, source, wakeup, plugins, input.frame_zero_bootstrap)
     }
 
     /// Creates an [`EarthViewport`] and synchronously installs a Frame-0 root tile plus
@@ -4518,16 +4814,15 @@ impl EarthViewport {
             false,
         );
         let retained = RetainedScene3D::new(cam_uniforms);
-        let gpu_ext_state = Arc::new(RwLock::new(crate::gpu_extension::EarthGpuFrameState::default()));
+        let gpu_ext_state = Arc::new(RwLock::new(
+            crate::gpu_extension::EarthGpuFrameState::default(),
+        ));
         retained.attach_gpu_extension(Arc::new(Mutex::new(
             crate::gpu_extension::EarthGpuExtension::new(Arc::clone(&gpu_ext_state)),
         )));
         if bootstrap_frame_zero {
-            let (frame, _) = RetainedTerrainBuilder::build_frame_zero_bootstrap(
-                input,
-                Some(&*source),
-                &plugins,
-            );
+            let (frame, _) =
+                RetainedTerrainBuilder::build_frame_zero_bootstrap(input, Some(&*source), &plugins);
             retained.update_terrain_preserving_camera(frame);
         }
         let world = Arc::new(RwLock::new(EarthWorld::new()));
@@ -4722,8 +5017,13 @@ impl EarthViewport {
         let Ok(mut world_guard) = self.world.write() else {
             return false;
         };
-        let (camera_eye_geo, camera_eye_ecef, camera_forward_ecef, camera_right_ecef, camera_up_ecef) =
-            self.input.camera.eye_pose_ecef(self.camera_up_dvec());
+        let (
+            camera_eye_geo,
+            camera_eye_ecef,
+            camera_forward_ecef,
+            camera_right_ecef,
+            camera_up_ecef,
+        ) = self.input.camera.eye_pose_ecef(self.camera_up_dvec());
         let mut ctx = crate::plugins::EarthWorldSyncContext {
             input: &self.input,
             low_level: ll,
@@ -5321,11 +5621,11 @@ impl EarthViewport {
         if !self.plugins.contains(PrecipitationPlugin::ID) {
             self.plugins.register(PrecipitationPlugin::new());
         }
-        let _ = self
-            .plugins
-            .with_plugin_mut::<PrecipitationPlugin, _>(PrecipitationPlugin::ID, |p| {
-                p.set_evaluator(evaluator);
-            });
+        let _ =
+            self.plugins
+                .with_plugin_mut::<PrecipitationPlugin, _>(PrecipitationPlugin::ID, |p| {
+                    p.set_evaluator(evaluator);
+                });
         self.publish_camera_and_particles();
     }
 
@@ -5334,11 +5634,11 @@ impl EarthViewport {
         if !self.plugins.contains(PrecipitationPlugin::ID) {
             self.plugins.register(PrecipitationPlugin::new());
         }
-        let _ = self
-            .plugins
-            .with_plugin_mut::<PrecipitationPlugin, _>(PrecipitationPlugin::ID, |p| {
-                p.set_temperature_provider(provider);
-            });
+        let _ =
+            self.plugins
+                .with_plugin_mut::<PrecipitationPlugin, _>(PrecipitationPlugin::ID, |p| {
+                    p.set_temperature_provider(provider);
+                });
         self.publish_camera_and_particles();
     }
 
@@ -5427,8 +5727,7 @@ impl EarthViewport {
             is_dragging: false,
             weather_snapshot: ws,
         };
-        let (other_dirty, particle_dirty, ocean_dirty) =
-            self.plugins.run_tick_detailed(dt_s, &ctx);
+        let (other_dirty, particle_dirty, ocean_dirty) = self.plugins.run_tick_detailed(dt_s, &ctx);
         if other_dirty {
             self.publish_camera_and_overlays();
             true
@@ -5570,9 +5869,7 @@ impl EarthViewport {
         };
         // Avoid a 1-frame jump to map_2d_morph=1.0 when initiating 3D -> 2D animation
         // (since `low_level_state` falls back to view_mode when `view_morph == 0.0`).
-        if mode == EarthViewMode::Mode2D
-            && self.linear_morph < 1e-4
-            && self.input.view_morph <= 0.0
+        if mode == EarthViewMode::Mode2D && self.linear_morph < 1e-4 && self.input.view_morph <= 0.0
         {
             self.input.view_morph = 1e-5;
         }
@@ -5832,7 +6129,8 @@ impl EarthViewport {
             self.idle_elapsed_s = 0.0;
             self.idle_stage = 0;
             if was_refined && !self.stopped.load(Ordering::Relaxed) {
-                self.worker.request_update_with_idle(self.input.clone(), 0.0);
+                self.worker
+                    .request_update_with_idle(self.input.clone(), 0.0);
             }
         } else if changed {
             self.idle_elapsed_s = 0.0;
@@ -5845,6 +6143,42 @@ impl EarthViewport {
         let mut cfg = self.input.idle_high_res;
         cfg.enabled = enabled;
         self.set_idle_high_res_config(cfg);
+    }
+
+    /// Returns whether GPU parent-to-child tile imagery crossfade is enabled (`true` by default).
+    #[inline]
+    pub fn tile_crossfade_enabled(&self) -> bool {
+        self.input.tile_crossfade_enabled
+    }
+
+    /// Enables or disables smooth GPU parent-to-child tile imagery crossfade at runtime.
+    pub fn set_tile_crossfade_enabled(&mut self, enabled: bool) {
+        if self.input.tile_crossfade_enabled != enabled {
+            self.input.tile_crossfade_enabled = enabled;
+            if !self.stopped.load(Ordering::Relaxed) {
+                let idle_f = self.idle_refinement_factor();
+                self.worker
+                    .request_update_with_idle(self.input.clone(), idle_f);
+            }
+        }
+    }
+
+    /// Returns the configured GPU tile imagery crossfade duration in milliseconds (`280` ms by default).
+    #[inline]
+    pub fn tile_crossfade_ms(&self) -> u32 {
+        self.input.tile_crossfade_ms
+    }
+
+    /// Updates the GPU tile imagery crossfade duration in milliseconds (`30..=2000` ms when active).
+    pub fn set_tile_crossfade_ms(&mut self, duration_ms: u32) {
+        if self.input.tile_crossfade_ms != duration_ms {
+            self.input.tile_crossfade_ms = duration_ms;
+            if !self.stopped.load(Ordering::Relaxed) {
+                let idle_f = self.idle_refinement_factor();
+                self.worker
+                    .request_update_with_idle(self.input.clone(), idle_f);
+            }
+        }
     }
 
     /// Returns the live unified [`crate::scene::EarthRenderQuality`] profile extracted from this viewport.
@@ -6051,7 +6385,8 @@ impl EarthViewport {
             self.idle_elapsed_s = 0.0;
             self.idle_stage = 0;
             if was_refined && !self.stopped.load(Ordering::Relaxed) {
-                self.worker.request_update_with_idle(self.input.clone(), 0.0);
+                self.worker
+                    .request_update_with_idle(self.input.clone(), 0.0);
                 queued_worker = true;
             }
             idle_refined = was_refined;
@@ -6148,7 +6483,8 @@ impl EarthViewport {
         self.idle_stage = 0;
         self.worker.set_tile_provider(config, elev_changed);
         if !self.stopped.load(Ordering::Relaxed) {
-            self.worker.request_update_with_idle(self.input.clone(), 0.0);
+            self.worker
+                .request_update_with_idle(self.input.clone(), 0.0);
         }
     }
 
@@ -6163,7 +6499,8 @@ impl EarthViewport {
         self.idle_stage = 0;
         self.worker.set_tile_source(source);
         if !self.stopped.load(Ordering::Relaxed) {
-            self.worker.request_update_with_idle(self.input.clone(), 0.0);
+            self.worker
+                .request_update_with_idle(self.input.clone(), 0.0);
         }
     }
 
@@ -6329,11 +6666,7 @@ impl EarthViewport {
             return false;
         };
         let has = guard.iter().any(|(_, obj)| {
-            obj.visible
-                && obj
-                    .label
-                    .as_ref()
-                    .is_some_and(|s| !s.trim().is_empty())
+            obj.visible && obj.label.as_ref().is_some_and(|s| !s.trim().is_empty())
         });
         has
     }
@@ -6388,17 +6721,14 @@ impl EarthViewport {
                 continue;
             };
             let z_col = tf.model_cols[2];
-            let z_scale = ((z_col[0] as f64).powi(2)
-                + (z_col[1] as f64).powi(2)
-                + (z_col[2] as f64).powi(2))
-            .sqrt();
+            let z_scale =
+                ((z_col[0] as f64).powi(2) + (z_col[1] as f64).powi(2) + (z_col[2] as f64).powi(2))
+                    .sqrt();
             let top_lift_m = (tf.local_aabb_max[2].max(0.0) as f64) * z_scale;
             let label_alt_m = tf.resolved_altitude_m + top_lift_m;
-            let Some((raw_x, raw_y, ndc_x, ndc_y, horizon_fade)) = projector.project_raw(
-                obj.position.lat_deg,
-                obj.position.lon_deg,
-                label_alt_m,
-            ) else {
+            let Some((raw_x, raw_y, ndc_x, ndc_y, horizon_fade)) =
+                projector.project_raw(obj.position.lat_deg, obj.position.lon_deg, label_alt_m)
+            else {
                 continue;
             };
             if horizon_fade <= 0.03 || ndc_x.abs() > 0.98 || ndc_y.abs() > 0.98 {
@@ -6608,8 +6938,14 @@ mod dem_morph_tests {
         vp.set_ocean_waves_enabled(false);
         {
             let st = vp.gpu_ext_state.read().unwrap();
-            assert!(!st.ocean.enabled, "GPU ocean must immediately turn OFF on toggle OFF");
-            assert!(!st.splashes.enabled, "GPU splashes must immediately turn OFF on toggle OFF");
+            assert!(
+                !st.ocean.enabled,
+                "GPU ocean must immediately turn OFF on toggle OFF"
+            );
+            assert!(
+                !st.splashes.enabled,
+                "GPU splashes must immediately turn OFF on toggle OFF"
+            );
         }
     }
 
@@ -6661,6 +6997,200 @@ mod dem_morph_tests {
             vp.idle_refinement_stage(),
             0,
             "real geographic pan must immediately reset Idle Hi-Res stage to 0"
+        );
+    }
+
+    fn solid_tile_image(rgba: [u8; 4]) -> crate::tiles::TileImage {
+        let mut pixels = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            pixels.extend_from_slice(&rgba);
+        }
+        crate::tiles::TileImage {
+            width: 4,
+            height: 4,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn gpu_tile_crossfade_enabled_by_default_blends_and_settles() {
+        let default_input = EarthInput::default();
+        assert!(
+            default_input.tile_crossfade_enabled,
+            "GPU tile crossfade must be enabled by default"
+        );
+        assert_eq!(default_input.tile_crossfade_ms, 280);
+
+        let mut input = EarthInput::globe().with_tile_crossfade_ms(60);
+        input.elevation_enabled = false;
+        input.camera.focus = Geodetic::new(37.82, -122.50, 0.0);
+        input.camera.eye_offset_m = [0.0, 0.0, 45_000.0];
+
+        let mut src = crate::tiles::MemoryTileSource::new();
+        src.insert_imagery(TileKey::new(0, 0, 0), solid_tile_image([220, 40, 40, 255]));
+
+        let mut builder = RetainedTerrainBuilder::new();
+        // Frame 1: every visible leaf resolves the z=0 ancestor fallback.
+        let (f1, _) = builder.build_frame(&input, &mut src, 1, true);
+        assert!(!f1.instances.is_empty());
+        assert!(!builder.has_active_imagery_crossfades());
+        let parent_tex_id = f1.instances[0].texture_id.expect("z=0 texture present");
+        assert!(f1
+            .instances
+            .iter()
+            .all(|i| i.blend_texture_id.is_none() && (i.blend_alpha - 1.0).abs() < 1e-6));
+
+        // Now deliver finer leaf imagery for every visible tile.
+        for inst in &f1.instances {
+            let k = TileKey::new(inst.key.level, inst.key.col, inst.key.row);
+            if k.level > 0 {
+                src.insert_imagery(k, solid_tile_image([40, 120, 240, 255]));
+            }
+        }
+
+        // Frame 2 (t ~= 0 ms): crossfade starts cleanly from z=0 parent to child imagery.
+        let (f2, _) = builder.build_frame(&input, &mut src, 2, true);
+        assert!(
+            builder.has_active_imagery_crossfades(),
+            "upgrading ancestor fallback to exact leaf must start GPU crossfade"
+        );
+        assert!(
+            !builder.frame_cache_valid_for_fast_path(&input),
+            "fast path must stay disabled while GPU crossfade is active"
+        );
+        let fading: Vec<_> = f2
+            .instances
+            .iter()
+            .filter(|i| i.blend_texture_id.is_some())
+            .collect();
+        assert!(
+            !fading.is_empty(),
+            "upgraded instances must carry blend_texture_id"
+        );
+        assert!(
+            fading
+                .iter()
+                .all(|i| i.blend_texture_id == Some(parent_tex_id) && i.blend_alpha < 0.99),
+            "fading instances must reference outgoing parent texture with alpha < 1"
+        );
+        assert!(
+            f2.textures.iter().any(|t| t.id == parent_tex_id),
+            "outgoing parent texture must stay resident in frame.textures while fading"
+        );
+        let alpha_start = fading[0].blend_alpha;
+
+        // Mid-fade progression (~30 ms of 60 ms).
+        std::thread::sleep(Duration::from_millis(30));
+        let (f3, _) = builder.build_frame(&input, &mut src, 3, true);
+        let mid_inst = f3
+            .instances
+            .iter()
+            .find(|i| i.key == fading[0].key)
+            .expect("tracked tile still visible");
+        assert!(
+            mid_inst.blend_alpha > alpha_start,
+            "crossfade alpha must progress smoothly over time: start={alpha_start}, mid={}",
+            mid_inst.blend_alpha
+        );
+
+        // Wait past duration -> settles cleanly with zero active crossfades.
+        std::thread::sleep(Duration::from_millis(55));
+        let (f4, _) = builder.build_frame(&input, &mut src, 4, true);
+        assert!(
+            !builder.has_active_imagery_crossfades(),
+            "GPU crossfade must settle cleanly once duration elapses"
+        );
+        assert!(
+            f4.instances
+                .iter()
+                .all(|i| i.blend_texture_id.is_none() && (i.blend_alpha - 1.0).abs() < 1e-6),
+            "settled tiles must emit blend_texture_id=None and blend_alpha=1.0"
+        );
+    }
+
+    #[test]
+    fn gpu_tile_crossfade_disabled_swaps_instantaneously() {
+        let mut input = EarthInput::globe().with_tile_crossfade(false);
+        input.elevation_enabled = false;
+        input.camera.focus = Geodetic::new(37.82, -122.50, 0.0);
+        input.camera.eye_offset_m = [0.0, 0.0, 45_000.0];
+
+        let mut src = crate::tiles::MemoryTileSource::new();
+        src.insert_imagery(TileKey::new(0, 0, 0), solid_tile_image([220, 40, 40, 255]));
+
+        let mut builder = RetainedTerrainBuilder::new();
+        let (f1, _) = builder.build_frame(&input, &mut src, 1, true);
+        for inst in &f1.instances {
+            let k = TileKey::new(inst.key.level, inst.key.col, inst.key.row);
+            if k.level > 0 {
+                src.insert_imagery(k, solid_tile_image([40, 120, 240, 255]));
+            }
+        }
+
+        let (f2, _) = builder.build_frame(&input, &mut src, 2, true);
+        assert!(
+            !builder.has_active_imagery_crossfades(),
+            "disabling tile_crossfade_enabled must never start crossfades"
+        );
+        assert!(
+            f2.instances
+                .iter()
+                .all(|i| i.blend_texture_id.is_none() && (i.blend_alpha - 1.0).abs() < 1e-6),
+            "disabled crossfade must swap instantaneously with blend_alpha=1.0"
+        );
+    }
+
+    #[test]
+    fn gpu_tile_crossfade_triggers_on_quadtree_subdivision_split() {
+        let mut input = EarthInput::globe().with_tile_crossfade_ms(200);
+        input.elevation_enabled = false;
+        input.camera.focus = Geodetic::new(37.82, -122.50, 0.0);
+        input.camera.eye_offset_m = [0.0, 0.0, 120_000.0];
+
+        let mut src = crate::tiles::MemoryTileSource::new();
+        src.insert_imagery(TileKey::new(0, 0, 0), solid_tile_image([80, 80, 80, 255]));
+
+        let mut builder = RetainedTerrainBuilder::new();
+        // Discover coarse leaves at 120 km altitude and populate exact parent imagery + cached child imagery.
+        let (probe_frame, _) = builder.build_frame(&input, &mut src, 1, true);
+        for inst in &probe_frame.instances {
+            let parent = TileKey::new(inst.key.level, inst.key.col, inst.key.row);
+            src.insert_imagery(parent, solid_tile_image([200, 60, 40, 255]));
+            for q in 0..4u8 {
+                if let Some(child) = parent.child(q) {
+                    src.insert_imagery(child, solid_tile_image([40, 200, 110, 255]));
+                }
+            }
+        }
+        // Rebuild cleanly with a fresh builder so Frame 1 settles on parent leaves with red imagery.
+        let mut builder = RetainedTerrainBuilder::new();
+        let (f1, _) = builder.build_frame(&input, &mut src, 1, true);
+        assert!(!builder.has_active_imagery_crossfades());
+        let parent_tex_ids: HashSet<u64> =
+            f1.instances.iter().filter_map(|i| i.texture_id).collect();
+        let max_z1 = f1.instances.iter().map(|i| i.key.level).max().unwrap_or(0);
+
+        // Zoom in 2x so quadtree subdivides parent leaves into already-cached child leaves.
+        input.camera.eye_offset_m = [0.0, 0.0, 55_000.0];
+        let (f2, _) = builder.build_frame(&input, &mut src, 2, true);
+        let max_z2 = f2.instances.iter().map(|i| i.key.level).max().unwrap_or(0);
+        assert!(
+            max_z2 > max_z1,
+            "zooming in must subdivide quadtree leaves: z1={max_z1}, z2={max_z2}"
+        );
+        assert!(
+            builder.has_active_imagery_crossfades(),
+            "quadtree subdivision into cached children must trigger parent->child GPU crossfade"
+        );
+        let split_fading = f2.instances.iter().any(|i| {
+            i.key.level > max_z1
+                && i.blend_texture_id
+                    .is_some_and(|bt| parent_tex_ids.contains(&bt))
+                && i.blend_alpha < 0.99
+        });
+        assert!(
+            split_fading,
+            "subdivided children must blend from their previous-frame parent leaf texture"
         );
     }
 }

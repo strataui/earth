@@ -301,10 +301,8 @@ fn heightmap_average_altitude_scales_tile_lod_distance_and_defaults_to_sea_level
         width: 4,
         height: 4,
         heights_m: vec![
-            4400.0, 4400.0, 4400.0, 4400.0,
-            4400.0, 4400.0, 4400.0, 4400.0,
-            3600.0, 3600.0, 3600.0, 3600.0,
-            3600.0, 3600.0, 3600.0, 3600.0,
+            4400.0, 4400.0, 4400.0, 4400.0, 4400.0, 4400.0, 4400.0, 4400.0, 3600.0, 3600.0, 3600.0,
+            3600.0, 3600.0, 3600.0, 3600.0, 3600.0,
         ],
     };
     assert!((elev.average_elevation_m() - 4000.0).abs() < 1e-3);
@@ -487,7 +485,10 @@ fn coons_neighbor_synthesis_and_ancestor_stitching_match_loaded_edges_with_zero_
         assert!((corner2.heights_m[i] - north[i]).abs() < 1e-3);
     }
     assert!(
-        corner2.heights_m.iter().all(|&h| h >= 2_500.0 && h <= 3_750.0),
+        corner2
+            .heights_m
+            .iter()
+            .all(|&h| h >= 2_500.0 && h <= 3_750.0),
         "2-edge adaptation must never plunge toward sea level"
     );
 
@@ -517,7 +518,10 @@ fn coons_neighbor_synthesis_and_ancestor_stitching_match_loaded_edges_with_zero_
         },
     )
     .expect("diagonal-only synthesis");
-    assert!(diag_only.heights_m.iter().all(|&h| (h - 2_850.0).abs() < 1e-3));
+    assert!(diag_only
+        .heights_m
+        .iter()
+        .all(|&h| (h - 2_850.0).abs() < 1e-3));
 
     // 5. Coarse ancestor stitching locks finer East neighbor edge while keeping West & interior peak.
     let mut coarse_vals = Vec::with_capacity(n * n);
@@ -534,7 +538,9 @@ fn coons_neighbor_synthesis_and_ancestor_stitching_match_loaded_edges_with_zero_
         height: n as u32,
         heights_m: coarse_vals,
     };
-    let finer_east: Vec<f32> = (0..n).map(|r| 2_950.0 + 120.0 * (r as f32 / denom)).collect();
+    let finer_east: Vec<f32> = (0..n)
+        .map(|r| 2_950.0 + 120.0 * (r as f32 / denom))
+        .collect();
     let stitched = stitch_elevation_with_neighbors(
         &coarse,
         (0.0, 0.0, 1.0, 1.0),
@@ -669,8 +675,7 @@ fn unloaded_single_tile_adapts_watertight_to_surrounding_heightmaps_until_loaded
         ll.map_2d_morph as f64,
         input.tile_projection,
     );
-    let (base_p, base_frame) =
-        project_morphed_point_and_frame(focus_lat, focus_lon, 0.0, morph);
+    let (base_p, base_frame) = project_morphed_point_and_frame(focus_lat, focus_lon, 0.0, morph);
     let n = missing_mesh.grid_res as usize;
     let center_dvec = strata_render::camera64::DVec3::new(
         missing_mesh.center_ecef[0],
@@ -692,7 +697,11 @@ fn unloaded_single_tile_adapts_watertight_to_surrounding_heightmaps_until_loaded
     }
 
     // 3. Verify 0 m watertight match against an adjacent loaded neighbor's shared edge vertices!
-    let east_key = TileKey::new(missing_key.level, (missing_key.x + 1) % per_axis, missing_key.y);
+    let east_key = TileKey::new(
+        missing_key.level,
+        (missing_key.x + 1) % per_axis,
+        missing_key.y,
+    );
     let east_id =
         strata_render::scene3d::TileKeyId::quadtree(east_key.level, east_key.x, east_key.y);
     if let Some(east_mesh) = frame_missing.meshes.iter().find(|m| m.key == east_id) {
@@ -787,8 +796,7 @@ fn frame_zero_bootstrap_populates_root_tile_and_procedural_skybox_synchronously(
         pixels: [11, 22, 33, 255].repeat(4),
     };
     cached_src.insert_imagery(TileKey::new(0, 0, 0), custom_root);
-    let vp_explicit =
-        EarthViewport::new_with_bootstrap(&default_input, Box::new(cached_src), true);
+    let vp_explicit = EarthViewport::new_with_bootstrap(&default_input, Box::new(cached_src), true);
     let frame_explicit = vp_explicit
         .retained_scene()
         .snapshot_terrain()
@@ -798,8 +806,11 @@ fn frame_zero_bootstrap_populates_root_tile_and_procedural_skybox_synchronously(
     assert_eq!(frame_explicit.textures[0].rgba8[..4], [11, 22, 33, 255]);
 
     // 4. On-demand EarthViewport::bootstrap_frame_zero works when unbootstrapped and is idempotent.
-    let mut vp_manual =
-        EarthViewport::new_with_bootstrap(&default_input, Box::new(MemoryTileSource::default()), false);
+    let mut vp_manual = EarthViewport::new_with_bootstrap(
+        &default_input,
+        Box::new(MemoryTileSource::default()),
+        false,
+    );
     if vp_manual.bootstrap_frame_zero() {
         let f = vp_manual
             .retained_scene()
@@ -820,14 +831,12 @@ fn frame_zero_bootstrap_populates_root_tile_and_procedural_skybox_synchronously(
     assert_eq!(scene_frame.meshes.len(), 1);
     assert_eq!(scene_frame.instances.len(), 1);
     assert!(scene_frame.environment.is_some());
-    assert!(
-        scene_frame
-            .environment
-            .as_ref()
-            .unwrap()
-            .skybox_cubemap
-            .is_none()
-    );
+    assert!(scene_frame
+        .environment
+        .as_ref()
+        .unwrap()
+        .skybox_cubemap
+        .is_none());
     assert_eq!(
         earth_scene
             .retained_scene()
@@ -852,17 +861,47 @@ fn earth_quality_preset_matrix_roundtrip_and_custom_detection() {
     };
 
     // 1. Canonical preset cycling, parsing, and display labels
-    assert_eq!(EarthQualityPreset::Low.next_canonical(), EarthQualityPreset::Medium);
-    assert_eq!(EarthQualityPreset::Medium.next_canonical(), EarthQualityPreset::High);
-    assert_eq!(EarthQualityPreset::High.next_canonical(), EarthQualityPreset::Ultra);
-    assert_eq!(EarthQualityPreset::Ultra.next_canonical(), EarthQualityPreset::Low);
-    assert_eq!(EarthQualityPreset::Custom.next_canonical(), EarthQualityPreset::Low);
+    assert_eq!(
+        EarthQualityPreset::Low.next_canonical(),
+        EarthQualityPreset::Medium
+    );
+    assert_eq!(
+        EarthQualityPreset::Medium.next_canonical(),
+        EarthQualityPreset::High
+    );
+    assert_eq!(
+        EarthQualityPreset::High.next_canonical(),
+        EarthQualityPreset::Ultra
+    );
+    assert_eq!(
+        EarthQualityPreset::Ultra.next_canonical(),
+        EarthQualityPreset::Low
+    );
+    assert_eq!(
+        EarthQualityPreset::Custom.next_canonical(),
+        EarthQualityPreset::Low
+    );
 
-    assert_eq!(EarthQualityPreset::from_str_loose("LOW"), Some(EarthQualityPreset::Low));
-    assert_eq!(EarthQualityPreset::from_str_loose("med"), Some(EarthQualityPreset::Medium));
-    assert_eq!(EarthQualityPreset::from_str_loose("high"), Some(EarthQualityPreset::High));
-    assert_eq!(EarthQualityPreset::from_str_loose("Ultra"), Some(EarthQualityPreset::Ultra));
-    assert_eq!(EarthQualityPreset::from_str_loose("custom"), Some(EarthQualityPreset::Custom));
+    assert_eq!(
+        EarthQualityPreset::from_str_loose("LOW"),
+        Some(EarthQualityPreset::Low)
+    );
+    assert_eq!(
+        EarthQualityPreset::from_str_loose("med"),
+        Some(EarthQualityPreset::Medium)
+    );
+    assert_eq!(
+        EarthQualityPreset::from_str_loose("high"),
+        Some(EarthQualityPreset::High)
+    );
+    assert_eq!(
+        EarthQualityPreset::from_str_loose("Ultra"),
+        Some(EarthQualityPreset::Ultra)
+    );
+    assert_eq!(
+        EarthQualityPreset::from_str_loose("custom"),
+        Some(EarthQualityPreset::Custom)
+    );
     assert_eq!(EarthQualityPreset::from_str_loose("unknown"), None);
 
     // 2. Every canonical preset round-trips cleanly through EarthInput
@@ -892,9 +931,15 @@ fn earth_quality_preset_matrix_roundtrip_and_custom_detection() {
         ("terrain_lighting_25d", |q| q.terrain_lighting_25d = false),
         ("terrain_shadows", |q| q.terrain_shadows = false),
         ("shadow_map_size", |q| q.shadow_map_size = 1024),
-        ("skybox_quality", |q| q.skybox_quality = SpaceSkyboxQuality::Low),
-        ("cloud_resolution", |q| q.cloud_resolution = CloudMapResolution::Low),
-        ("ocean_coastal_shoaling", |q| q.ocean_coastal_shoaling = false),
+        ("skybox_quality", |q| {
+            q.skybox_quality = SpaceSkyboxQuality::Low
+        }),
+        ("cloud_resolution", |q| {
+            q.cloud_resolution = CloudMapResolution::Low
+        }),
+        ("ocean_coastal_shoaling", |q| {
+            q.ocean_coastal_shoaling = false
+        }),
         ("idle_high_res", |q| q.idle_high_res = true),
         ("idle_extra_leaf_budget", |q| q.idle_extra_leaf_budget = 256),
     ];
@@ -930,7 +975,10 @@ fn earth_viewport_live_quality_preset_and_individual_setter_custom_tracking() {
     assert_eq!(vp.tile_grid(), 33);
     assert_eq!(vp.local_atmosphere_config().shadow_map_size, 4096);
     assert_eq!(vp.space_config().skybox_quality, SpaceSkyboxQuality::Ultra);
-    assert_eq!(vp.weather_config().cloud_resolution, CloudMapResolution::Ultra);
+    assert_eq!(
+        vp.weather_config().cloud_resolution,
+        CloudMapResolution::Ultra
+    );
     assert!(vp.idle_high_res_config().enabled);
 
     vp.set_quality_preset(EarthQualityPreset::Low);
@@ -1043,7 +1091,10 @@ fn earth_view_center_on_host_location_async_centers_without_blocking_frame_zero(
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(resolved, "Async host location fix must resolve and apply in step_frame");
+    assert!(
+        resolved,
+        "Async host location fix must resolve and apply in step_frame"
+    );
 
     let cam1 = view.camera_state();
     assert!((cam1.lat_deg - 41.0082).abs() < 1e-4);
@@ -1052,6 +1103,3 @@ fn earth_view_center_on_host_location_async_centers_without_blocking_frame_zero(
 
     mock.reset_to_defaults();
 }
-
-
-

@@ -213,8 +213,7 @@ pub fn moist_adiabatic_lapse_rate_k_per_km(temp_c: f64, pressure_hpa: f64) -> f6
 pub fn wet_bulb_temp_c(temp_c: f64, relative_humidity: f64) -> f64 {
     let rh = (relative_humidity.clamp(0.05, 1.0)) * 100.0;
     let t = temp_c.clamp(-80.0, 60.0);
-    let tw = t * (0.151_977 * (rh + 8.313_659).sqrt()).atan()
-        + (t + rh).atan()
+    let tw = t * (0.151_977 * (rh + 8.313_659).sqrt()).atan() + (t + rh).atan()
         - (rh - 1.676_331).atan()
         + 0.003_918_38 * rh.powf(1.5) * (0.023_101 * rh).atan()
         - 4.686_035;
@@ -287,7 +286,12 @@ impl Default for AtmosphereConfig {
 
 impl AtmosphereConfig {
     /// Evaluates the full physical atmospheric column at `(lat_deg, altitude_msl_m, ground_elev_m)`.
-    pub fn evaluate(&self, lat_deg: f64, altitude_msl_m: f64, ground_elev_m: f64) -> AtmosphereSample {
+    pub fn evaluate(
+        &self,
+        lat_deg: f64,
+        altitude_msl_m: f64,
+        ground_elev_m: f64,
+    ) -> AtmosphereSample {
         let base_t = if self.latitude_climatology {
             climatological_sea_level_temp_c(lat_deg)
         } else {
@@ -366,7 +370,8 @@ fn integrate_moist_adiabatic(base_temp_c: f64, ref_alt: f64, target_alt: f64) ->
     let integrate_to = |z_end: f64| -> (f64, f64) {
         let total_dz = z_end - clamped_ref;
         if total_dz.abs() < 1e-6 {
-            let l0 = moist_adiabatic_lapse_rate_k_per_km(base_temp_c, isa_pressure_hpa(clamped_ref));
+            let l0 =
+                moist_adiabatic_lapse_rate_k_per_km(base_temp_c, isa_pressure_hpa(clamped_ref));
             return (base_temp_c, l0);
         }
         let steps = ((total_dz.abs() / 50.0).ceil() as usize).clamp(1, 300);
@@ -468,7 +473,11 @@ pub struct StaticAtmosphereProvider;
 
 impl TemperatureProvider for StaticAtmosphereProvider {
     fn sample(&self, query: AtmosphereQuery, fallback: &AtmosphereConfig) -> AtmosphereSample {
-        fallback.evaluate(query.lat_deg, query.altitude_msl_m, query.ground_elevation_m)
+        fallback.evaluate(
+            query.lat_deg,
+            query.altitude_msl_m,
+            query.ground_elevation_m,
+        )
     }
 }
 
@@ -547,7 +556,11 @@ impl OpenMeteoSounding {
         let (temp_c, lapse) = self
             .sample_temperature_and_lapse(query.altitude_msl_m)
             .unwrap_or_else(|| {
-                let s = cfg.evaluate(query.lat_deg, query.altitude_msl_m, query.ground_elevation_m);
+                let s = cfg.evaluate(
+                    query.lat_deg,
+                    query.altitude_msl_m,
+                    query.ground_elevation_m,
+                );
                 (s.temperature_c, s.lapse_rate_k_per_km)
             });
         let rh = self.relative_humidity.clamp(0.05, 1.0);
@@ -814,10 +827,7 @@ impl OpenMeteoTemperatureProvider {
                     return;
                 }
             }
-            if guard
-                .global_backoff_until
-                .is_some_and(|until| now < until)
-            {
+            if guard.global_backoff_until.is_some_and(|until| now < until) {
                 return;
             }
             if guard
@@ -905,7 +915,11 @@ impl TemperatureProvider for OpenMeteoTemperatureProvider {
         if let Some(sounding) = cached {
             sounding.to_sample(query, fallback)
         } else {
-            fallback.evaluate(query.lat_deg, query.altitude_msl_m, query.ground_elevation_m)
+            fallback.evaluate(
+                query.lat_deg,
+                query.altitude_msl_m,
+                query.ground_elevation_m,
+            )
         }
     }
 }
@@ -1689,7 +1703,10 @@ impl PrecipitationPlugin {
             .input
             .camera_up_ecef
             .map(|[x, y, z]| DVec3::new(x, y, z));
-        let flat_t = ctx.low_level.local_25d_blend.max(ctx.low_level.map_2d_morph);
+        let flat_t = ctx
+            .low_level
+            .local_25d_blend
+            .max(ctx.low_level.map_2d_morph);
         let morph = stabilized_surface_morph(
             ctx.input.camera.focus,
             flat_t as f64,
@@ -1976,9 +1993,9 @@ impl EarthPlugin for PrecipitationPlugin {
             state.phase_n =
                 (state.phase_n + ((layer.wind_mps[1] as f64) * dt_step) / extent_xy + pan_n)
                     .rem_euclid(1.0);
-            state.phase_z =
-                (state.phase_z - ((layer.fall_speed_mps as f64) * dt_step) / extent_z + pan_u)
-                    .rem_euclid(1.0);
+            state.phase_z = (state.phase_z - ((layer.fall_speed_mps as f64) * dt_step) / extent_z
+                + pan_u)
+                .rem_euclid(1.0);
 
             let sprite = match &layer.sprite {
                 ParticleSprite::RainStreak => RetainedParticleSprite::ProceduralStreak,

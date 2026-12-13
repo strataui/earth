@@ -141,10 +141,7 @@ impl EarthGpuExtension {
 
     #[inline]
     fn snapshot(&self) -> EarthGpuFrameState {
-        self.state
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.state.read().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
@@ -163,11 +160,7 @@ impl GpuSceneExtension for EarthGpuExtension {
         self.splashes.encode_compute(ctx, encoder, &frame.splashes);
     }
 
-    fn render_water(
-        &mut self,
-        ctx: &GpuExtensionFrameCtx<'_>,
-        pass: &mut wgpu::RenderPass<'_>,
-    ) {
+    fn render_water(&mut self, ctx: &GpuExtensionFrameCtx<'_>, pass: &mut wgpu::RenderPass<'_>) {
         let frame = self.snapshot();
         self.ocean.render_water(ctx, pass, &frame.ocean);
     }

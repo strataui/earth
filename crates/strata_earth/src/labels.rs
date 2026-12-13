@@ -1882,7 +1882,7 @@ pub fn builtin_world_labels() -> Vec<EarthMapLabel> {
 /// town/suburb names (`place`), and highway route codes (`highway` `ref`, e.g. `CT05`, `US-101`).
 pub struct LiveMapLabelStore {
     inner: Arc<Mutex<LiveLabelState>>,
-    revision: Arc< std::sync::atomic::AtomicU64 >,
+    revision: Arc<std::sync::atomic::AtomicU64>,
     wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -2287,14 +2287,10 @@ impl EarthScreenProjector {
         let rx = rel.x as f32;
         let ry = rel.y as f32;
         let rz = rel.z as f32;
-        let clip_x =
-            self.vp[0][0] * rx + self.vp[1][0] * ry + self.vp[2][0] * rz + self.vp[3][0];
-        let clip_y =
-            self.vp[0][1] * rx + self.vp[1][1] * ry + self.vp[2][1] * rz + self.vp[3][1];
-        let clip_z =
-            self.vp[0][2] * rx + self.vp[1][2] * ry + self.vp[2][2] * rz + self.vp[3][2];
-        let clip_w =
-            self.vp[0][3] * rx + self.vp[1][3] * ry + self.vp[2][3] * rz + self.vp[3][3];
+        let clip_x = self.vp[0][0] * rx + self.vp[1][0] * ry + self.vp[2][0] * rz + self.vp[3][0];
+        let clip_y = self.vp[0][1] * rx + self.vp[1][1] * ry + self.vp[2][1] * rz + self.vp[3][1];
+        let clip_z = self.vp[0][2] * rx + self.vp[1][2] * ry + self.vp[2][2] * rz + self.vp[3][2];
+        let clip_w = self.vp[0][3] * rx + self.vp[1][3] * ry + self.vp[2][3] * rz + self.vp[3][3];
         if clip_w <= 0.001 {
             return None;
         }

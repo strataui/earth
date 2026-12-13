@@ -515,10 +515,8 @@ impl GlobalCloudMapStore {
                         if let Ok(mut cmap) = cached_by_url.write() {
                             cmap.insert(url_owned.clone(), Arc::clone(&tex_arc));
                         }
-                        let still_active = active_url
-                            .read()
-                            .map(|a| *a == url_owned)
-                            .unwrap_or(false);
+                        let still_active =
+                            active_url.read().map(|a| *a == url_owned).unwrap_or(false);
                         if still_active {
                             if let Ok(mut guard) = target.write() {
                                 let next_rev = guard.0 + 1;

@@ -239,7 +239,11 @@ impl GeoCellGrid {
     /// Returns the geodetic center of `cell` at `height_m = 0.0`.
     pub fn cell_center(&self, cell: GeoCellId) -> Geodetic {
         let b = self.cell_bounds(cell);
-        Geodetic::new(0.5 * (b.lat0 + b.lat1), wrap_longitude(0.5 * (b.lon0 + b.lon1)), 0.0)
+        Geodetic::new(
+            0.5 * (b.lat0 + b.lat1),
+            wrap_longitude(0.5 * (b.lon0 + b.lon1)),
+            0.0,
+        )
     }
 
     /// Deterministically derives a 64-bit seed unique to `(world_seed, cell)`.
@@ -256,7 +260,11 @@ impl GeoCellGrid {
         center_lon: f64,
         radius_m: f64,
     ) -> Vec<GeoCellId> {
-        if !center_lat.is_finite() || !center_lon.is_finite() || !radius_m.is_finite() || radius_m <= 0.0 {
+        if !center_lat.is_finite()
+            || !center_lon.is_finite()
+            || !radius_m.is_finite()
+            || radius_m <= 0.0
+        {
             return Vec::new();
         }
         let c_lat = clamp_latitude(center_lat).clamp(-89.5, 89.5);
@@ -913,8 +921,14 @@ mod tests {
             let se = Geodetic::new(b.lat0, b.lon1, 0.0);
             let h = geodetic_distance_m(sw, nw);
             let w = geodetic_distance_m(sw, se);
-            assert!((h - 500.0).abs() < 2.0, "cell height mismatch at lat {lat}: {h}");
-            assert!((w - 500.0).abs() < 5.0, "cell width mismatch at lat {lat}: {w}");
+            assert!(
+                (h - 500.0).abs() < 2.0,
+                "cell height mismatch at lat {lat}: {h}"
+            );
+            assert!(
+                (w - 500.0).abs() < 5.0,
+                "cell width mismatch at lat {lat}: {w}"
+            );
         }
     }
 
@@ -949,7 +963,9 @@ mod tests {
         for dr in -2..=2 {
             let row = center_cell.row + dr;
             let cols = grid.cols_in_row(row);
-            let base_col = grid.cell_at(grid.cell_center(GeoCellId { row, col: 0 }).lat_deg, 179.998).col;
+            let base_col = grid
+                .cell_at(grid.cell_center(GeoCellId { row, col: 0 }).lat_deg, 179.998)
+                .col;
             for dc in -2i64..=2 {
                 let col = (base_col as i64 + dc).rem_euclid(cols as i64) as u64;
                 all_samples.extend(scatter_cell_points(&grid, GeoCellId { row, col }, &cfg));
@@ -988,7 +1004,10 @@ mod tests {
                 assert_eq!(pa, pb);
             }
         }
-        assert!(shared_count > 0, "overlapping camera radii must share deterministic IDs");
+        assert!(
+            shared_count > 0,
+            "overlapping camera radii must share deterministic IDs"
+        );
     }
 
     #[test]
@@ -1046,7 +1065,12 @@ mod tests {
             assert!(across <= cfg.half_width_m + 0.2, "corridor across={across}");
             let fd_bearing = geodetic_bearing_deg(p0.position, p1.position);
             let diff = ((p0.heading_deg - fd_bearing + 540.0).rem_euclid(360.0) - 180.0).abs();
-            assert!(diff < 4.0, "corridor heading mismatch: {} vs {}", p0.heading_deg, fd_bearing);
+            assert!(
+                diff < 4.0,
+                "corridor heading mismatch: {} vs {}",
+                p0.heading_deg,
+                fd_bearing
+            );
         }
 
         // Open ping-pong polyline motion reverses cleanly at endpoints.

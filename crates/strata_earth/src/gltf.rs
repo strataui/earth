@@ -639,44 +639,41 @@ fn parse_glb_internal(bytes: &[u8], split_by_material: bool) -> Result<Vec<Weath
             };
 
             // Normals (transformed to ENU, or computed from triangle faces if absent)
-            let mut prim_normals: Vec<[f32; 3]> =
-                if let Some(n_idx) = j_usize(j_field(attrs, "NORMAL")) {
-                    let (nbin, nbase, ncount, ncomp, nstride, _) = read_accessor(n_idx)?;
-                    if ncomp == 5126 && ncount == pcount {
-                        let nstep = nstride.max(12);
-                        let mut out = Vec::with_capacity(ncount);
-                        for i in 0..ncount {
-                            let o = nbase + i * nstep;
-                            if o + 12 > nbin.len() {
-                                break;
-                            }
-                            let x = f32::from_le_bytes([
-                                nbin[o],
-                                nbin[o + 1],
-                                nbin[o + 2],
-                                nbin[o + 3],
-                            ]);
-                            let y = f32::from_le_bytes([
-                                nbin[o + 4],
-                                nbin[o + 5],
-                                nbin[o + 6],
-                                nbin[o + 7],
-                            ]);
-                            let z = f32::from_le_bytes([
-                                nbin[o + 8],
-                                nbin[o + 9],
-                                nbin[o + 10],
-                                nbin[o + 11],
-                            ]);
-                            out.push(transform_normal_gltf_to_enu(&world_mat, [x, y, z]));
+            let mut prim_normals: Vec<[f32; 3]> = if let Some(n_idx) =
+                j_usize(j_field(attrs, "NORMAL"))
+            {
+                let (nbin, nbase, ncount, ncomp, nstride, _) = read_accessor(n_idx)?;
+                if ncomp == 5126 && ncount == pcount {
+                    let nstep = nstride.max(12);
+                    let mut out = Vec::with_capacity(ncount);
+                    for i in 0..ncount {
+                        let o = nbase + i * nstep;
+                        if o + 12 > nbin.len() {
+                            break;
                         }
-                        out
-                    } else {
-                        Vec::new()
+                        let x =
+                            f32::from_le_bytes([nbin[o], nbin[o + 1], nbin[o + 2], nbin[o + 3]]);
+                        let y = f32::from_le_bytes([
+                            nbin[o + 4],
+                            nbin[o + 5],
+                            nbin[o + 6],
+                            nbin[o + 7],
+                        ]);
+                        let z = f32::from_le_bytes([
+                            nbin[o + 8],
+                            nbin[o + 9],
+                            nbin[o + 10],
+                            nbin[o + 11],
+                        ]);
+                        out.push(transform_normal_gltf_to_enu(&world_mat, [x, y, z]));
                     }
+                    out
                 } else {
                     Vec::new()
-                };
+                }
+            } else {
+                Vec::new()
+            };
             if prim_normals.len() != pcount {
                 let mut acc = vec![[0.0f32; 3]; pcount];
                 for tri in prim_tri_indices.chunks_exact(3) {
@@ -713,68 +710,65 @@ fn parse_glb_internal(bytes: &[u8], split_by_material: bool) -> Result<Vec<Weath
             }
 
             // TEXCOORD_0
-            let mut prim_uvs: Vec<[f32; 2]> =
-                if let Some(uv_idx) = j_usize(j_field(attrs, "TEXCOORD_0")) {
-                    let (ubin, ubase, ucount, ucomp, ustride, _) = read_accessor(uv_idx)?;
-                    let mut out = Vec::with_capacity(ucount.min(pcount));
-                    if ucount == pcount {
-                        match ucomp {
-                            5126 => {
-                                let step = ustride.max(8);
-                                for i in 0..pcount {
-                                    let o = ubase + i * step;
-                                    if o + 8 > ubin.len() {
-                                        break;
-                                    }
-                                    let u = f32::from_le_bytes([
-                                        ubin[o],
-                                        ubin[o + 1],
-                                        ubin[o + 2],
-                                        ubin[o + 3],
-                                    ]);
-                                    let v = f32::from_le_bytes([
-                                        ubin[o + 4],
-                                        ubin[o + 5],
-                                        ubin[o + 6],
-                                        ubin[o + 7],
-                                    ]);
-                                    out.push([u, v]);
+            let mut prim_uvs: Vec<[f32; 2]> = if let Some(uv_idx) =
+                j_usize(j_field(attrs, "TEXCOORD_0"))
+            {
+                let (ubin, ubase, ucount, ucomp, ustride, _) = read_accessor(uv_idx)?;
+                let mut out = Vec::with_capacity(ucount.min(pcount));
+                if ucount == pcount {
+                    match ucomp {
+                        5126 => {
+                            let step = ustride.max(8);
+                            for i in 0..pcount {
+                                let o = ubase + i * step;
+                                if o + 8 > ubin.len() {
+                                    break;
                                 }
+                                let u = f32::from_le_bytes([
+                                    ubin[o],
+                                    ubin[o + 1],
+                                    ubin[o + 2],
+                                    ubin[o + 3],
+                                ]);
+                                let v = f32::from_le_bytes([
+                                    ubin[o + 4],
+                                    ubin[o + 5],
+                                    ubin[o + 6],
+                                    ubin[o + 7],
+                                ]);
+                                out.push([u, v]);
                             }
-                            5121 => {
-                                let step = ustride.max(2);
-                                for i in 0..pcount {
-                                    let o = ubase + i * step;
-                                    if o + 2 > ubin.len() {
-                                        break;
-                                    }
-                                    out.push([
-                                        ubin[o] as f32 / 255.0,
-                                        ubin[o + 1] as f32 / 255.0,
-                                    ]);
-                                }
-                            }
-                            5123 => {
-                                let step = ustride.max(4);
-                                for i in 0..pcount {
-                                    let o = ubase + i * step;
-                                    if o + 4 > ubin.len() {
-                                        break;
-                                    }
-                                    let u = u16::from_le_bytes([ubin[o], ubin[o + 1]]) as f32
-                                        / 65535.0;
-                                    let v = u16::from_le_bytes([ubin[o + 2], ubin[o + 3]]) as f32
-                                        / 65535.0;
-                                    out.push([u, v]);
-                                }
-                            }
-                            _ => {}
                         }
+                        5121 => {
+                            let step = ustride.max(2);
+                            for i in 0..pcount {
+                                let o = ubase + i * step;
+                                if o + 2 > ubin.len() {
+                                    break;
+                                }
+                                out.push([ubin[o] as f32 / 255.0, ubin[o + 1] as f32 / 255.0]);
+                            }
+                        }
+                        5123 => {
+                            let step = ustride.max(4);
+                            for i in 0..pcount {
+                                let o = ubase + i * step;
+                                if o + 4 > ubin.len() {
+                                    break;
+                                }
+                                let u = u16::from_le_bytes([ubin[o], ubin[o + 1]]) as f32 / 65535.0;
+                                let v =
+                                    u16::from_le_bytes([ubin[o + 2], ubin[o + 3]]) as f32 / 65535.0;
+                                out.push([u, v]);
+                            }
+                        }
+                        _ => {}
                     }
-                    out
-                } else {
-                    Vec::new()
-                };
+                }
+                out
+            } else {
+                Vec::new()
+            };
             if prim_uvs.len() != pcount {
                 prim_uvs.resize(pcount, [0.0, 0.0]);
             }

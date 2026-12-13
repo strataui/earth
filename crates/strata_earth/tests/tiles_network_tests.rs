@@ -284,10 +284,8 @@ fn test_dynamic_priority_and_night_lights_streaming() {
         encode_test_png(2, 2, &px_night),
     );
 
-    let temp_dir = std::env::temp_dir().join(format!(
-        "strata_dynamic_queue_night_{}",
-        std::process::id()
-    ));
+    let temp_dir =
+        std::env::temp_dir().join(format!("strata_dynamic_queue_night_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_dir);
 
     let mut source = NetworkTileSource::osm()
@@ -322,7 +320,11 @@ fn test_dynamic_priority_and_night_lights_streaming() {
         .provider_config()
         .night_cache_namespace()
         .expect("night namespace");
-    assert!(temp_dir.join("night").join(night_ns).join("7/37/48.jpg").is_file());
+    assert!(temp_dir
+        .join("night")
+        .join(night_ns)
+        .join("7/37/48.jpg")
+        .is_file());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -399,7 +401,10 @@ fn test_end_frame_cancels_stale_queued_tasks_and_prioritizes_center_at_low_alt()
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while *count < general_workers {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            assert!(!rem.is_zero(), "expected general worker threads to reach gate");
+            assert!(
+                !rem.is_zero(),
+                "expected general worker threads to reach gate"
+            );
             let (g, _) = cv.wait_timeout(count, rem).unwrap();
             count = g;
         }
@@ -564,8 +569,12 @@ fn test_elevation_lane_never_stalls_behind_fine_imagery_and_coarse_maps_lead() {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         let urls = requested.lock().unwrap().clone();
-        let has_leaf = urls.iter().any(|u| u.contains("elev.example.test/14/4823/6160"));
-        let has_z12 = urls.iter().any(|u| u.contains("elev.example.test/12/1205/1540"));
+        let has_leaf = urls
+            .iter()
+            .any(|u| u.contains("elev.example.test/14/4823/6160"));
+        let has_z12 = urls
+            .iter()
+            .any(|u| u.contains("elev.example.test/12/1205/1540"));
         let has_z8 = urls.iter().any(|u| u.contains("elev.example.test/8/75/96"));
         if has_leaf && has_z12 && has_z8 {
             assert!(
@@ -600,7 +609,10 @@ fn test_elevation_lane_never_stalls_behind_fine_imagery_and_coarse_maps_lead() {
         if imagery.len() >= 3 {
             break imagery;
         }
-        assert!(std::time::Instant::now() < deadline, "imagery never drained");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "imagery never drained"
+        );
         std::thread::sleep(Duration::from_millis(10));
     };
     {
@@ -639,7 +651,9 @@ fn test_fetch_kind_weights_are_elevation_first() {
 
 #[test]
 fn test_tile_url_quadkey_tms_and_api_key_templates() {
-    use strata_earth::{format_tile_url, tile_key_to_quadkey, TileProviderConfig, TileProviderPreset};
+    use strata_earth::{
+        format_tile_url, tile_key_to_quadkey, TileProviderConfig, TileProviderPreset,
+    };
 
     // Level 3 (x=3, y=5): x bits = 011, y bits = 101 -> interleaved quadkey = "213"
     let key = TileKey::new(3, 3, 5);
@@ -663,22 +677,26 @@ fn test_tile_url_quadkey_tms_and_api_key_templates() {
         Some("SECRET_TOKEN"),
     );
     // z=3 -> 8 rows; -y = 8 - 1 - 5 = 2
-    assert_eq!(tms_url, "https://tms.example.test/3/3/2.png?key=SECRET_TOKEN");
+    assert_eq!(
+        tms_url,
+        "https://tms.example.test/3/3/2.png?key=SECRET_TOKEN"
+    );
 
     // Verify all public presets produce distinct valid imagery cache namespaces
     let mut seen_ns = std::collections::HashSet::new();
     for &p in TileProviderPreset::public_presets() {
         let ns = TileProviderConfig::preset(p).imagery_cache_namespace();
-        assert!(seen_ns.insert(ns), "duplicate cache namespace for preset {p:?}");
+        assert!(
+            seen_ns.insert(ns),
+            "duplicate cache namespace for preset {p:?}"
+        );
     }
 }
 
 #[test]
 fn test_provider_switching_isolates_caches_and_preserves_shared_elevation() {
-    let temp_dir = std::env::temp_dir().join(format!(
-        "strata_provider_isolation_{}",
-        std::process::id()
-    ));
+    let temp_dir =
+        std::env::temp_dir().join(format!("strata_provider_isolation_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_dir);
 
     let key = TileKey::new(6, 12, 24);
@@ -695,17 +713,13 @@ fn test_provider_switching_isolates_caches_and_preserves_shared_elevation() {
         encode_test_png(2, 2, &px_b),
     );
 
-    let mut cfg_a = TileProviderConfig::custom(
-        "prov_a",
-        "https://provider-a.example.test/{z}/{x}/{y}.png",
-    )
-    .with_terrarium_elevation();
+    let mut cfg_a =
+        TileProviderConfig::custom("prov_a", "https://provider-a.example.test/{z}/{x}/{y}.png")
+            .with_terrarium_elevation();
     cfg_a.subdomains = vec![];
-    let mut cfg_b = TileProviderConfig::custom(
-        "prov_b",
-        "https://provider-b.example.test/{z}/{x}/{y}.png",
-    )
-    .with_terrarium_elevation();
+    let mut cfg_b =
+        TileProviderConfig::custom("prov_b", "https://provider-b.example.test/{z}/{x}/{y}.png")
+            .with_terrarium_elevation();
     cfg_b.subdomains = vec![];
 
     let mut src = NetworkTileSource::from_provider(cfg_a)
@@ -727,7 +741,10 @@ fn test_provider_switching_isolates_caches_and_preserves_shared_elevation() {
         .imagery(key)
         .unwrap()
         .expect("provider B tile must arrive cleanly");
-    assert_eq!(img_b.pixels, px_b, "provider B must not bleed provider A tiles");
+    assert_eq!(
+        img_b.pixels, px_b,
+        "provider B must not bleed provider A tiles"
+    );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -745,7 +762,10 @@ fn test_z0_to_z4_unpacked_provider_streams_and_upgrades_over_embedded_placeholde
         encode_test_png(2, 2, &custom_px),
     );
 
-    let cfg = TileProviderConfig::custom("custom_no_pack", "https://custom-z2.example.test/{z}/{x}/{y}.png");
+    let cfg = TileProviderConfig::custom(
+        "custom_no_pack",
+        "https://custom-z2.example.test/{z}/{x}/{y}.png",
+    );
     let net = NetworkTileSource::from_provider(cfg).with_transport(mock);
     let mut src = EarthDefaultTileSource::with_network(net);
     assert!(!src.has_matching_base_pack());
@@ -770,14 +790,10 @@ fn test_z0_to_z4_unpacked_provider_streams_and_upgrades_over_embedded_placeholde
 
 #[test]
 fn test_sebm0001_pack_roundtrip_matches_provider_at_z0_to_z2() {
-    use strata_earth::{
-        encode_sebm_pack, BaseWorldMapPack, EarthDefaultTileSource, TileSource,
-    };
+    use strata_earth::{encode_sebm_pack, BaseWorldMapPack, EarthDefaultTileSource, TileSource};
 
-    let temp_dir = std::env::temp_dir().join(format!(
-        "strata_sebm_pack_test_{}",
-        std::process::id()
-    ));
+    let temp_dir =
+        std::env::temp_dir().join(format!("strata_sebm_pack_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir).unwrap();
 
@@ -795,11 +811,9 @@ fn test_sebm0001_pack_roundtrip_matches_provider_at_z0_to_z2() {
     assert_eq!(parsed.len(), 2);
     assert_eq!(parsed.tile(k2).unwrap().pixels, custom_px);
 
-    let cfg = TileProviderConfig::custom(
-        "custom_pack",
-        "https://packed.example.test/{z}/{x}/{y}.png",
-    )
-    .with_base_pack_id(Some("custom_pack"));
+    let cfg =
+        TileProviderConfig::custom("custom_pack", "https://packed.example.test/{z}/{x}/{y}.png")
+            .with_base_pack_id(Some("custom_pack"));
     let mock = MockHttpTransport::new();
     let net = NetworkTileSource::from_provider(cfg).with_transport(mock.clone());
     let mut src = EarthDefaultTileSource::with_network(net).with_pack_dir(&temp_dir);
@@ -906,7 +920,8 @@ fn test_unavailable_placeholder_tile_ignored_and_falls_back_to_ancestor() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let parent_img = parent_loaded.expect("lower-res parent tile z=13 must be automatically loaded");
+    let parent_img =
+        parent_loaded.expect("lower-res parent tile z=13 must be automatically loaded");
     assert_eq!(parent_img.pixels, real_rgba);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -972,9 +987,7 @@ fn fetch_monitor_tracks_in_flight_queued_and_recent_completions() {
                 "imagery fetches should only run on non-elevation-lane workers"
             );
             assert!(
-                snap.top_queued
-                    .windows(2)
-                    .all(|w| w[0].score >= w[1].score),
+                snap.top_queued.windows(2).all(|w| w[0].score >= w[1].score),
                 "top_queued must be sorted descending by live priority score"
             );
             break;
@@ -1138,7 +1151,9 @@ fn test_imagery_lane_streams_close_land_without_stalling_behind_slow_dem() {
     let monitor = source.fetch_monitor();
     let snap = monitor.snapshot(8, 8);
     assert!(
-        snap.in_flight.iter().all(|f| f.kind == strata_earth::TileFetchKind::Elevation),
+        snap.in_flight
+            .iter()
+            .all(|f| f.kind == strata_earth::TileFetchKind::Elevation),
         "only blocked DEM tasks should still be in-flight"
     );
 
@@ -1150,4 +1165,67 @@ fn test_imagery_lane_streams_close_land_without_stalling_behind_slow_dem() {
     }
 }
 
+#[test]
+fn test_api_key_providers_skip_requests_until_key_supplied_and_new_presets() {
+    use strata_earth::{TileProviderConfig, TileProviderPreset};
 
+    assert!(!TileProviderPreset::ArcGisWorldImagery.requires_api_key());
+    assert!(!TileProviderPreset::GoogleSatellite.requires_api_key());
+    assert!(!TileProviderPreset::EoxSentinel2Cloudless.requires_api_key());
+    assert!(TileProviderPreset::MapboxSatellite.requires_api_key());
+    assert!(TileProviderPreset::MapboxStreets.requires_api_key());
+    assert!(TileProviderPreset::MapTilerSatellite.requires_api_key());
+    assert!(TileProviderPreset::all_presets().contains(&TileProviderPreset::EoxSentinel2Cloudless));
+    assert!(TileProviderPreset::all_presets().contains(&TileProviderPreset::MapTilerSatellite));
+
+    // All presets produce distinct cache namespaces.
+    let mut seen = std::collections::HashSet::new();
+    for &p in TileProviderPreset::all_presets() {
+        let cfg = TileProviderConfig::preset(p);
+        assert_eq!(cfg.requires_api_key(), p.requires_api_key());
+        assert!(seen.insert(cfg.imagery_cache_namespace()));
+    }
+
+    let key = TileKey::new(6, 12, 24);
+    let px = [80, 140, 220, 255].repeat(4);
+    let mock = MockHttpTransport::new();
+    mock.set_response(
+        "https://api.maptiler.com/tiles/satellite-v2/6/12/24.jpg?key=MY_MT_KEY",
+        encode_test_png(2, 2, &px),
+    );
+
+    let cfg_no_key = TileProviderConfig::preset(TileProviderPreset::MapTilerSatellite);
+    assert!(cfg_no_key.requires_api_key());
+    assert!(!cfg_no_key.has_api_key());
+
+    let mut source = NetworkTileSource::from_provider(cfg_no_key).with_transport(mock);
+    assert!(source.imagery(key).unwrap().is_none());
+    source.end_frame();
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        source.stats().network_requests,
+        0,
+        "provider requiring API key must not fire network requests while key is missing"
+    );
+
+    // Supply API key -> requests start immediately and tile loads cleanly.
+    let cfg_with_key =
+        TileProviderConfig::preset(TileProviderPreset::MapTilerSatellite).with_api_key("MY_MT_KEY");
+    assert!(cfg_with_key.has_api_key());
+    source.apply_provider(&cfg_with_key);
+
+    let mut loaded = None;
+    for _ in 0..80 {
+        if let Some(img) = source.imagery(key).unwrap() {
+            loaded = Some(img);
+            break;
+        }
+        source.end_frame();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        loaded.is_some(),
+        "tile must stream immediately once a valid API key is set"
+    );
+    assert!(source.stats().network_requests >= 1);
+}

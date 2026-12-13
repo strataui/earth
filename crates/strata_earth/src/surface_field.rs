@@ -160,9 +160,18 @@ pub(crate) fn compute_surface_edt(
     for y in 0..height {
         let base = y * width;
         for x in 0..width {
-            row_in[x] = if water_mask[base + x] < 0.45 { 0.0 } else { INF };
+            row_in[x] = if water_mask[base + x] < 0.45 {
+                0.0
+            } else {
+                INF
+            };
         }
-        edt_1d(&row_in[..width], &mut row_out[..width], &mut v_buf, &mut z_buf);
+        edt_1d(
+            &row_in[..width],
+            &mut row_out[..width],
+            &mut v_buf,
+            &mut z_buf,
+        );
         for x in 0..width {
             let sq = row_out[x];
             d2_m[base + x] = if sq >= INF * 0.5 { INF } else { sq * dx2 };
@@ -174,9 +183,18 @@ pub(crate) fn compute_surface_edt(
     for x in 0..width {
         for y in 0..height {
             let sq_m = d2_m[y * width + x];
-            row_in[y] = if sq_m >= INF * 0.5 { INF } else { sq_m * inv_dy2 };
+            row_in[y] = if sq_m >= INF * 0.5 {
+                INF
+            } else {
+                sq_m * inv_dy2
+            };
         }
-        edt_1d(&row_in[..height], &mut row_out[..height], &mut v_buf, &mut z_buf);
+        edt_1d(
+            &row_in[..height],
+            &mut row_out[..height],
+            &mut v_buf,
+            &mut z_buf,
+        );
         for y in 0..height {
             let sq = row_out[y];
             dist_m[y * width + x] = if sq >= INF * 0.5 {
@@ -406,9 +424,8 @@ impl SurfaceDistanceField {
         }
 
         let dlat_m = (lat_deg - d.center_lat_deg).to_radians() * wgs84::A;
-        let dlon_m = wrap_longitude(lon_deg - d.center_lon_deg).to_radians()
-            * wgs84::A
-            * d.center_cos_lat;
+        let dlon_m =
+            wrap_longitude(lon_deg - d.center_lon_deg).to_radians() * wgs84::A * d.center_cos_lat;
         let half = d.half_span_m as f64;
         if !dlat_m.is_finite() || !dlon_m.is_finite() || dlat_m.abs() > half || dlon_m.abs() > half
         {

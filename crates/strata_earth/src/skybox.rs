@@ -228,11 +228,7 @@ pub fn vec_to_healpix_face_uv(v: [f64; 3]) -> (u8, f64, f64) {
                 (1.0 - jp).clamp(0.0, 0.999_999),
             )
         } else {
-            (
-                ntt + 8,
-                jp.clamp(0.0, 0.999_999),
-                jm.clamp(0.0, 0.999_999),
-            )
+            (ntt + 8, jp.clamp(0.0, 0.999_999), jm.clamp(0.0, 0.999_999))
         }
     }
 }
@@ -510,11 +506,7 @@ pub fn decode_ssky(bytes: &[u8]) -> Result<(u32, [Arc<Vec<u8>>; 6]), String> {
         let decoded = image::load_from_memory(&bytes[off..off + len])
             .map_err(|e| format!("decode .ssky face {idx}: {e}"))?;
         let resized = if decoded.width() != face_size || decoded.height() != face_size {
-            decoded.resize_exact(
-                face_size,
-                face_size,
-                image::imageops::FilterType::Triangle,
-            )
+            decoded.resize_exact(face_size, face_size, image::imageops::FilterType::Triangle)
         } else {
             decoded
         };
@@ -551,7 +543,13 @@ type WakeupFn = Arc<dyn Fn() + Send + Sync>;
 /// local OS disk cache, and live NASA/IPAC IRSA + ESA Gaia HiPS fallback.
 pub struct SpaceSkyboxStore {
     state: Arc<Mutex<SkyboxStoreState>>,
-    current: Arc<RwLock<(u64, Option<Arc<RetainedCubemapTexture>>, Option<SkyboxRequestKey>)>>,
+    current: Arc<
+        RwLock<(
+            u64,
+            Option<Arc<RetainedCubemapTexture>>,
+            Option<SkyboxRequestKey>,
+        )>,
+    >,
     wakeup: Option<WakeupFn>,
 }
 
@@ -750,7 +748,9 @@ fn fetch_or_synthesize_skybox(
     }
 
     if !cfg.allow_direct_hips_fallback {
-        return Err(format!("skybox pack {filename} unavailable and HiPS fallback disabled"));
+        return Err(format!(
+            "skybox pack {filename} unavailable and HiPS fallback disabled"
+        ));
     }
 
     // 2. Direct live synthesis fallback from NASA/IPAC IRSA & ESA Gaia HiPS `Norder3/Allsky`.

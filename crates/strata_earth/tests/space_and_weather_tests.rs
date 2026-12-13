@@ -698,7 +698,11 @@ fn healpix_cubemap_projection_and_ssky_roundtrip() {
     // Galactic North Pole J2000 direction should transform close to (0, 0, +1) in Galactic frame.
     let ngp_icrs = [-0.867_666_149, -0.198_076_373, 0.455_983_776];
     let ngp_gal = icrs_to_galactic(ngp_icrs);
-    assert!(ngp_gal[2] > 0.999_9, "expected NGP z ~ +1, got {:?}", ngp_gal);
+    assert!(
+        ngp_gal[2] > 0.999_9,
+        "expected NGP z ~ +1, got {:?}",
+        ngp_gal
+    );
 
     // Galactic Center (1, 0, 0) lands on HEALPix base face 4!
     let (bf, _u, _v) = vec_to_healpix_face_uv([1.0, 0.0, 0.0]);
@@ -720,7 +724,10 @@ fn healpix_cubemap_projection_and_ssky_roundtrip() {
         std::array::from_fn(|i| Arc::new([20 + (i as u8) * 10, 30, 50, 255].repeat(256)));
     let wise: [Arc<Vec<u8>>; 6] = std::array::from_fn(|_| Arc::new([180, 90, 40, 255].repeat(256)));
     let comp = blend_composite_cubemap(&gaia, None, Some(&wise));
-    assert!(comp[0][0] > gaia[0][0], "AllWISE highlight should boost composite red");
+    assert!(
+        comp[0][0] > gaia[0][0],
+        "AllWISE highlight should boost composite red"
+    );
 
     let png_bytes = encode_ssky_png(
         face_size,
@@ -774,7 +781,8 @@ fn rolling_assets_and_legacy_fallback_caches_atomically() {
     );
 
     // 2. Spin up local mock HTTP server serving wrong SHA on /assets/ and valid pinned SHA on /assets-legacy/.
-    let faces: [Arc<Vec<u8>>; 6] = std::array::from_fn(|i| Arc::new([40 + (i as u8) * 15, 60, 120, 255].repeat(64)));
+    let faces: [Arc<Vec<u8>>; 6] =
+        std::array::from_fn(|i| Arc::new([40 + (i as u8) * 15, 60, 120, 255].repeat(64)));
     let valid_ssky = encode_ssky_png(
         8,
         SpaceSkyboxSurvey::GaiaDr3Optical,
@@ -802,8 +810,12 @@ fn rolling_assets_and_legacy_fallback_caches_atomically() {
             license: Some("ESA/Gaia/DPAC".to_string()),
         },
     );
-    let parsed = AssetManifest::from_json_str(&manifest.to_json_string()).expect("manifest roundtrip");
-    assert_eq!(parsed.entries[&fname].sha256.as_deref(), Some(expected_sha.as_str()));
+    let parsed =
+        AssetManifest::from_json_str(&manifest.to_json_string()).expect("manifest roundtrip");
+    assert_eq!(
+        parsed.entries[&fname].sha256.as_deref(),
+        Some(expected_sha.as_str())
+    );
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock cdn");
     let addr = listener.local_addr().unwrap();
@@ -836,12 +848,17 @@ fn rolling_assets_and_legacy_fallback_caches_atomically() {
                 let _ = stream.write_all(hdr.as_bytes());
                 let _ = stream.write_all(&valid_clone);
             } else {
-                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
             }
         }
     });
 
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let tmp_cache = std::env::temp_dir().join(format!("strata_earth_test_cache_{stamp}"));
     let mut cfg = AssetSourceConfig::default()
         .with_cdn_base(Some(format!("http://{addr}")))
@@ -879,11 +896,19 @@ fn rolling_assets_and_legacy_fallback_caches_atomically() {
 
     // SpaceSkyboxStore reads synchronously from cache even when offline, and clears when Off!
     let store = SpaceSkyboxStore::new(None);
-    store.ensure_loaded(SpaceSkyboxSurvey::GaiaDr3Optical, SpaceSkyboxQuality::Low, &cfg);
+    store.ensure_loaded(
+        SpaceSkyboxSurvey::GaiaDr3Optical,
+        SpaceSkyboxQuality::Low,
+        &cfg,
+    );
     let (rev1, cube1) = store.snapshot();
     assert!(rev1 >= 1 && cube1.as_ref().is_some_and(|c| c.face_size == 8));
 
-    store.ensure_loaded(SpaceSkyboxSurvey::GaiaDr3Optical, SpaceSkyboxQuality::Off, &cfg);
+    store.ensure_loaded(
+        SpaceSkyboxSurvey::GaiaDr3Optical,
+        SpaceSkyboxQuality::Off,
+        &cfg,
+    );
     let (rev2, cube2) = store.snapshot();
     assert!(rev2 > rev1 && cube2.is_none());
 
