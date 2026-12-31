@@ -5,6 +5,8 @@ pub mod acceptance;
 pub mod assets_cdn;
 pub mod astro;
 pub mod basemap;
+pub mod bvh;
+pub mod camera_controller;
 pub mod controller;
 pub mod descriptor;
 #[cfg(feature = "widget")]
@@ -16,12 +18,14 @@ pub mod gpu_ocean;
 pub mod gpu_splashes;
 pub mod json;
 pub mod labels;
+pub mod mesh_io;
 pub mod ocean;
 pub mod plugins;
 pub mod precipitation;
 pub mod raycast;
 pub mod satellites;
 pub mod scene;
+pub mod scene_graph;
 pub mod ship_impostors;
 #[cfg(feature = "ships")]
 pub mod ships;
@@ -62,6 +66,12 @@ pub use basemap::{
     embedded_base_tile, encode_sebm_pack, BaseWorldMapPack, EarthDefaultTileSource,
     EmbeddedBaseMapSource, MAX_EMBEDDED_BASE_LEVEL,
 };
+pub use bvh::{AnalyticalShape, MeshBvh};
+pub use camera_controller::{
+    CameraBindings, CameraKey, CameraMode, CameraModifiers, CameraMouseAction, CameraMouseBinding,
+    CameraMouseButton, CameraViewSnapshot, EarthCameraController, OrbitCenter,
+    DEFAULT_LOCK_25D_MAX_RANGE_M,
+};
 pub use controller::{
     altitude_for_zoom_2d, fly_to, zoom_2d_for_altitude, EarthOrbitController,
     DEFAULT_FLY_TO_ALTITUDE_M, DEFAULT_FOV_Y_DEG, FULL_25D_PITCH_TAPER_START_M,
@@ -101,6 +111,7 @@ pub use geodesy::{
     MAX_QUADTREE_LEAVES,
 };
 pub use gltf::{parse_glb_mesh, parse_glb_submeshes, WeatherConfig, WeatherMesh};
+pub use mesh_io::{parse_gltf_json_mesh, parse_obj_mesh, parse_stl_mesh};
 pub use ocean::{classify_non_land_water, compute_coastal_sdf_grid, OceanWavesPlugin};
 pub use plugins::{
     sample_land_mask_at, CelestialPlugin, CityLightsPlugin, EarthDynamicOverlayContext,
@@ -121,7 +132,13 @@ pub use precipitation::{
     DEFAULT_CLOUD_CEILING_MSL_M, DEFAULT_CLOUD_FADE_BAND_M, ISA_LAPSE_RATE_K_PER_KM,
     ISA_SEA_LEVEL_PRESSURE_HPA, ISA_TROPOPAUSE_ALT_M,
 };
-pub use raycast::{raycast_ray, raycast_surface_ray, raycast_viewport, EarthRayHit};
+pub use raycast::{
+    horizontal_plane_drag_delta, project_ray_to_axis, ray_axis_drag_delta_m, raycast_all_ray,
+    raycast_elevation_plane_ray, raycast_objects_ray, raycast_ray, raycast_surface_ray,
+    raycast_tangent_plane_ray, raycast_viewport, vertical_altitude_drag_delta_m,
+    world_to_screen_for_morph, AxisProjection, EarthRayHit, ObjectRayHit, PlaneDragDelta,
+    ProjectedScreenPoint, Ray3D, RaycastFilter, SceneRayHit, WorldPoint,
+};
 pub use satellites::{
     build_3d_satellites_meshes, embedded_satellite_elements, parse_celestrak_gp_json,
     propagate_satellite_ecef, PropagatedSatellite, SatelliteCatalogStore, SatelliteElement,
@@ -181,6 +198,12 @@ pub use widget::{
 pub use worker::{
     EarthFetchDebugSnapshot, EarthTileWorker, EarthViewport, EarthViewportStats,
     RetainedBuildStats, RetainedTerrainBuilder, TerrainBuildDebugSummary,
+};
+pub use scene_graph::{
+    AlphaMode3D, EntityId, EntityKind, EntityPart, GeoMarker, GeoOverlayPrimitive, GeoPolyline,
+    GeoPositionAnchor, GeoRotation, GeoTransform, GizmoAxis, GizmoMode, IncrementalUpdateStats,
+    MarkerStyle, MaterialHandle, MaterialRegistry, MeshHandle, PartId, PbrMaterial, PolylineWidth,
+    ResolvedEntityWorldTransform, SceneEntity, DEFAULT_ENTITY_LAYER_MASK,
 };
 pub use world::{
     normalize_local_quat, quat_to_local_basis_enu, EarthGeometry, EarthMaterial, EarthMeshId,

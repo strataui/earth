@@ -1933,6 +1933,79 @@ impl EarthScene {
         self.world_mut(|w| w.clear());
     }
 
+    pub fn register_mesh_handle(
+        &mut self,
+        geometry: crate::world::EarthGeometry,
+    ) -> crate::scene_graph::MeshHandle {
+        self.world_mut(|w| w.register_mesh_handle(geometry))
+    }
+
+    pub fn register_material(
+        &mut self,
+        material: crate::scene_graph::PbrMaterial,
+    ) -> crate::scene_graph::MaterialHandle {
+        self.world_mut(|w| w.register_material(material))
+    }
+
+    pub fn spawn_entity(
+        &mut self,
+        transform: crate::scene_graph::GeoTransform,
+        kind: crate::scene_graph::EntityKind,
+    ) -> crate::scene_graph::EntityId {
+        self.world_mut(|w| w.spawn_entity(transform, kind))
+    }
+
+    pub fn spawn_group(
+        &mut self,
+        transform: crate::scene_graph::GeoTransform,
+    ) -> crate::scene_graph::EntityId {
+        self.world_mut(|w| w.spawn_group(transform))
+    }
+
+    pub fn spawn_mesh(
+        &mut self,
+        transform: crate::scene_graph::GeoTransform,
+        mesh: crate::scene_graph::MeshHandle,
+        material: crate::scene_graph::MaterialHandle,
+    ) -> crate::scene_graph::EntityId {
+        self.world_mut(|w| w.spawn_mesh(transform, mesh, material))
+    }
+
+    pub fn spawn_assembly(
+        &mut self,
+        transform: crate::scene_graph::GeoTransform,
+        parts: Vec<crate::scene_graph::EntityPart>,
+    ) -> crate::scene_graph::EntityId {
+        self.world_mut(|w| w.spawn_assembly(transform, parts))
+    }
+
+    pub fn spawn_polyline(
+        &mut self,
+        polyline: crate::scene_graph::GeoPolyline,
+    ) -> crate::scene_graph::EntityId {
+        self.world_mut(|w| w.spawn_polyline(polyline))
+    }
+
+    pub fn spawn_marker(
+        &mut self,
+        transform: crate::scene_graph::GeoTransform,
+        marker: crate::scene_graph::GeoMarker,
+    ) -> crate::scene_graph::EntityId {
+        self.world_mut(|w| w.spawn_marker(transform, marker))
+    }
+
+    pub fn set_parent(
+        &mut self,
+        child: crate::scene_graph::EntityId,
+        parent: Option<crate::scene_graph::EntityId>,
+    ) -> bool {
+        self.world_mut(|w| w.set_parent(child, parent))
+    }
+
+    pub fn remove_entity(&mut self, id: crate::scene_graph::EntityId) -> bool {
+        self.world_mut(|w| w.remove_entity(id))
+    }
+
     /// Evaluates the world transform of `id` (including live `Terrain` vs `SeaLevel` altitude)
     /// against `input` and the most recently loaded DEM elevation snapshot.
     pub fn resolve_object_transform(
@@ -2039,6 +2112,219 @@ impl EarthScene {
                 0.0
             }
         })
+    }
+
+    fn morph_for_input(input: &EarthInput) -> crate::geodesy::SurfaceMorphParams {
+        let low = input.low_level_state();
+        let flat_t = low.local_25d_blend.max(low.map_2d_morph);
+        stabilized_surface_morph(
+            input.camera.focus,
+            flat_t as f64,
+            low.map_2d_morph as f64,
+            input.tile_projection,
+        )
+    }
+
+    /// Unprojects `(screen_x, screen_y)` to a world-space [`crate::raycast::Ray3D`] matching `input`.
+    pub fn screen_to_ray(
+        &self,
+        screen_x: f64,
+        screen_y: f64,
+        input: &EarthInput,
+    ) -> Option<crate::raycast::Ray3D> {
+        let vw = input.viewport.width as f64;
+        let vh = input.viewport.height as f64;
+        if vw <= 0.0 || vh <= 0.0 {
+            return None;
+        }
+        let morph = Self::morph_for_input(input);
+        let up = input.camera_up_ecef.map(|[x, y, z]| DVec3::new(x, y, z));
+        let (origin, dir) = crate::geodesy::screen_to_ray_for_morph(
+            screen_x,
+            screen_y,
+            vw,
+            vh,
+            &input.camera,
+            morph,
+            up,
+        );
+        Some(crate::raycast::Ray3D::new(origin, dir))
+    }
+
+    /// Projects a [`Geodetic`] or ECEF [`DVec3`] point to screen coordinates matching `input`.
+    pub fn world_to_screen(
+        &self,
+        point: impl Into<crate::raycast::WorldPoint>,
+        input: &EarthInput,
+    ) -> Option<crate::raycast::ProjectedScreenPoint> {
+        let morph = Self::morph_for_input(input);
+        let up = input.camera_up_ecef.map(|[x, y, z]| DVec3::new(x, y, z));
+        crate::raycast::world_to_screen_for_morph(
+            point,
+            input.viewport.width as f64,
+            input.viewport.height as f64,
+            &input.camera,
+            morph,
+            up,
+        )
+    }
+
+    /// Raycasts `(screen_x, screen_y)` against a constant elevation surface `alt_msl_m` (metres MSL).
+    pub fn raycast_elevation_plane(
+        &self,
+        screen_x: f64,
+        screen_y: f64,
+        alt_msl_m: f64,
+        input: &EarthInput,
+    ) -> Option<EarthRayHit> {
+        let ray = self.screen_to_ray(screen_x, screen_y, input)?;
+        crate::raycast::raycast_elevation_plane_ray(ray, alt_msl_m, Self::morph_for_input(input))
+    }
+
+    /// Raycasts `(screen_x, screen_y)` against the local tangent plane at `origin_geodetic`.
+    pub fn raycast_tangent_plane(
+        &self,
+        screen_x: f64,
+        screen_y: f64,
+        origin_geodetic: Geodetic,
+        input: &EarthInput,
+    ) -> Option<EarthRayHit> {
+        let ray = self.screen_to_ray(screen_x, screen_y, input)?;
+        crate::raycast::raycast_tangent_plane_ray(ray, origin_geodetic, Self::morph_for_input(input))
+    }
+
+    /// Raycasts `(screen_x, screen_y)` against scene objects/assemblies/markers/polylines matching `filter`.
+    pub fn raycast_objects(
+        &self,
+        screen_x: f64,
+        screen_y: f64,
+        filter: &crate::raycast::RaycastFilter,
+        input: &EarthInput,
+    ) -> Vec<crate::raycast::ObjectRayHit> {
+        let Some(ray) = self.screen_to_ray(screen_x, screen_y, input) else {
+            return Vec::new();
+        };
+        let morph = Self::morph_for_input(input);
+        let elev_on = input.elevation_enabled;
+        let rb = &self.retained_builder;
+        let Ok(guard) = self.world.read() else {
+            return Vec::new();
+        };
+        crate::raycast::raycast_objects_ray(
+            ray,
+            input.viewport.height as f64,
+            input.camera.fov_y_deg,
+            elev_on,
+            morph,
+            &guard,
+            filter,
+            &|lat, lon| {
+                if elev_on {
+                    rb.sample_ground_elevation_m(lat, lon)
+                } else {
+                    0.0
+                }
+            },
+        )
+    }
+
+    /// Returns the nearest matching object hit for `(screen_x, screen_y)`.
+    pub fn raycast_object(
+        &self,
+        screen_x: f64,
+        screen_y: f64,
+        filter: &crate::raycast::RaycastFilter,
+        input: &EarthInput,
+    ) -> Option<crate::raycast::ObjectRayHit> {
+        self.raycast_objects(screen_x, screen_y, filter, input)
+            .into_iter()
+            .next()
+    }
+
+    /// Raycasts `(screen_x, screen_y)` against both scene objects and terrain sorted by distance.
+    pub fn raycast_all(
+        &self,
+        screen_x: f64,
+        screen_y: f64,
+        filter: &crate::raycast::RaycastFilter,
+        input: &EarthInput,
+    ) -> Vec<crate::raycast::SceneRayHit> {
+        let Some(ray) = self.screen_to_ray(screen_x, screen_y, input) else {
+            return Vec::new();
+        };
+        let morph = Self::morph_for_input(input);
+        let elev_on = input.elevation_enabled;
+        let rb = &self.retained_builder;
+        let guard = self.world.read().ok();
+        crate::raycast::raycast_all_ray(
+            ray,
+            input.viewport.height as f64,
+            input.camera.fov_y_deg,
+            elev_on,
+            morph,
+            guard.as_deref(),
+            filter,
+            &|lat, lon| {
+                if elev_on {
+                    rb.sample_ground_elevation_m(lat, lon)
+                } else {
+                    0.0
+                }
+            },
+        )
+    }
+
+    /// Projects `(screen_x, screen_y)` onto the closest point along an arbitrary world axis.
+    pub fn project_screen_to_axis(
+        &self,
+        screen_x: f64,
+        screen_y: f64,
+        axis_origin_ecef: DVec3,
+        axis_dir_ecef: DVec3,
+        input: &EarthInput,
+    ) -> Option<crate::raycast::AxisProjection> {
+        let ray = self.screen_to_ray(screen_x, screen_y, input)?;
+        crate::raycast::project_ray_to_axis(ray, axis_origin_ecef, axis_dir_ecef)
+    }
+
+    /// Computes signed vertical Z/altitude drag displacement in metres between two screen pixels.
+    pub fn vertical_drag_delta_m(
+        &self,
+        start_x: f64,
+        start_y: f64,
+        end_x: f64,
+        end_y: f64,
+        origin_geodetic: Geodetic,
+        input: &EarthInput,
+    ) -> Option<f64> {
+        let r0 = self.screen_to_ray(start_x, start_y, input)?;
+        let r1 = self.screen_to_ray(end_x, end_y, input)?;
+        crate::raycast::vertical_altitude_drag_delta_m(
+            r0,
+            r1,
+            origin_geodetic,
+            Self::morph_for_input(input),
+        )
+    }
+
+    /// Computes horizontal tangent-plane drag displacement between two screen pixels.
+    pub fn horizontal_plane_drag_delta(
+        &self,
+        start_x: f64,
+        start_y: f64,
+        end_x: f64,
+        end_y: f64,
+        origin_geodetic: Geodetic,
+        input: &EarthInput,
+    ) -> Option<crate::raycast::PlaneDragDelta> {
+        let r0 = self.screen_to_ray(start_x, start_y, input)?;
+        let r1 = self.screen_to_ray(end_x, end_y, input)?;
+        crate::raycast::horizontal_plane_drag_delta(
+            r0,
+            r1,
+            origin_geodetic,
+            Self::morph_for_input(input),
+        )
     }
 
     /// Converts the current 3D scene into a compositor `DrawViewport3D` command.

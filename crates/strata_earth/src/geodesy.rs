@@ -298,7 +298,13 @@ pub fn horizon_distance_m(altitude_m: f64) -> f64 {
 /// altitude-derived value.
 pub fn depth_range(altitude_m: f64, horizon_m: f64, requested_near: f64) -> (f64, f64) {
     let altitude = altitude_m.max(0.0);
-    let near = (altitude / 100.0).max(requested_near).clamp(0.05, 1.0e6);
+    let min_near = if altitude < 5.0 { 1e-4 } else { 0.05 };
+    let eff_req = if altitude < 5.0 {
+        requested_near.min((altitude * 0.02).max(1e-4))
+    } else {
+        requested_near
+    };
+    let near = (altitude / 100.0).max(eff_req).clamp(min_near, 1.0e6);
     let far = if altitude >= GLOBE_ALTITUDE_M {
         horizon_m * 2.0 + 100_000.0
     } else {
@@ -454,7 +460,7 @@ impl EarthCamera {
             let dlat_deg = focus_lat - morph.focus.lat_deg;
             let east_m = dlon_deg.to_radians() * wgs84::A;
             let north_m = dlat_deg.to_radians() * wgs84::A;
-            let dist = self.eye_distance_m().max(self.altitude_m()).max(1.0);
+            let dist = self.eye_distance_m().max(self.altitude_m()).max(0.01);
             let aim = origin
                 .add(frame.east.scale(east_m))
                 .add(frame.north.scale(north_m));

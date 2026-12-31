@@ -17,9 +17,18 @@ use strata_render::scene3d::{
 use strata_render::terrain3d::MeshBuilder;
 use strata_style::Color;
 
+use crate::bvh::{AnalyticalShape, MeshBvh};
 use crate::geodesy::{
     geodetic_to_ecef, project_morphed_point_and_frame, wgs84, wrap_longitude, AltitudeMode,
     GeoPosition, Geodetic, LocalFrame, SurfaceMorphParams,
+};
+use crate::scene_graph::{
+    evaluate_polyline_world_points, local_rot_scale_mat3, mat3_mul, mat3_transform_vec,
+    resolve_polyline_radius_m, resolve_relative_geodetic, EntityId, EntityKind, EntityPart,
+    GeoMarker, GeoOverlayPrimitive, GeoPolyline, GeoPositionAnchor, GeoRotation, GeoTransform,
+    GizmoAxis, GizmoMode, IncrementalUpdateStats, MarkerStyle, MaterialHandle, MaterialRegistry,
+    MeshHandle, PartId, PbrMaterial, PolylineWidth, ResolvedEntityWorldTransform, SceneEntity,
+    DEFAULT_ENTITY_LAYER_MASK,
 };
 
 /// Stable handle to an [`EarthObject`] spawned in an [`EarthWorld`].
@@ -270,6 +279,22 @@ pub enum EarthGeometry {
         segments: u32,
         anchor: ObjectAnchor,
     },
+    /// Triaxial ellipsoid with independent semi-axes `(radius_x_m, radius_y_m, radius_z_m)`.
+    Ellipsoid {
+        radius_x_m: f64,
+        radius_y_m: f64,
+        radius_z_m: f64,
+        segments: u32,
+        rings: u32,
+        anchor: ObjectAnchor,
+    },
+    /// Horizontal local ENU plane centered at `(0, 0, 0)` with `+Z` normal.
+    Plane {
+        width_m: f64,
+        depth_m: f64,
+        subdivisions_x: u32,
+        subdivisions_y: u32,
+    },
     /// Surveyor / waypoint 3D pin whose tip touches `(0, 0, 0)` and rises to `height_m`.
     BeaconPin { height_m: f64, radius_m: f64 },
     /// 3D tubular polyline connecting geodetic waypoints (`points` evaluated live against terrain/sea-level).
@@ -290,6 +315,19 @@ pub enum EarthGeometry {
     /// Binary glTF 2.0 `.glb` model scaled by `unit_scale_m`.
     Glb {
         bytes: Arc<[u8]>,
+        unit_scale_m: f64,
+        anchor: ObjectAnchor,
+    },
+    /// Binary or ASCII `.stl` mesh scaled by `unit_scale_m`.
+    Stl {
+        bytes: Arc<[u8]>,
+        unit_scale_m: f64,
+        anchor: ObjectAnchor,
+    },
+    /// Wavefront `.obj` UTF-8 mesh scaled by `unit_scale_m`.
+    Obj {
+        source: Arc<str>,
+        y_up: bool,
         unit_scale_m: f64,
         anchor: ObjectAnchor,
     },
@@ -349,6 +387,47 @@ impl EarthGeometry {
             length_m,
             segments: 20,
             anchor: ObjectAnchor::Center,
+        }
+    }
+
+    #[inline]
+    pub const fn ellipsoid(radius_x_m: f64, radius_y_m: f64, radius_z_m: f64) -> Self {
+        Self::Ellipsoid {
+            radius_x_m,
+            radius_y_m,
+            radius_z_m,
+            segments: 24,
+            rings: 16,
+            anchor: ObjectAnchor::Center,
+        }
+    }
+
+    #[inline]
+    pub const fn plane(width_m: f64, depth_m: f64) -> Self {
+        Self::Plane {
+            width_m,
+            depth_m,
+            subdivisions_x: 1,
+            subdivisions_y: 1,
+        }
+    }
+
+    #[inline]
+    pub fn stl(bytes: impl Into<Arc<[u8]>>, unit_scale_m: f64) -> Self {
+        Self::Stl {
+            bytes: bytes.into(),
+            unit_scale_m,
+            anchor: ObjectAnchor::Base,
+        }
+    }
+
+    #[inline]
+    pub fn obj(source: impl Into<Arc<str>>, y_up: bool, unit_scale_m: f64) -> Self {
+        Self::Obj {
+            source: source.into(),
+            y_up,
+            unit_scale_m,
+            anchor: ObjectAnchor::Base,
         }
     }
 
@@ -424,6 +503,41 @@ impl EarthGeometry {
                 ..
             } => Self::Glb {
                 bytes,
+                unit_scale_m,
+                anchor,
+            },
+            Self::Ellipsoid {
+                radius_x_m,
+                radius_y_m,
+                radius_z_m,
+                segments,
+                rings,
+                ..
+            } => Self::Ellipsoid {
+                radius_x_m,
+                radius_y_m,
+                radius_z_m,
+                segments,
+                rings,
+                anchor,
+            },
+            Self::Stl {
+                bytes,
+                unit_scale_m,
+                ..
+            } => Self::Stl {
+                bytes,
+                unit_scale_m,
+                anchor,
+            },
+            Self::Obj {
+                source,
+                y_up,
+                unit_scale_m,
+                ..
+            } => Self::Obj {
+                source,
+                y_up,
                 unit_scale_m,
                 anchor,
             },
@@ -758,10 +872,39 @@ enum PrimitiveCacheKey {
         seg: u32,
         anchor: ObjectAnchor,
     },
+    Ellipsoid {
+        rx: u64,
+        ry: u64,
+        rz: u64,
+        seg: u32,
+        rings: u32,
+        anchor: ObjectAnchor,
+    },
+    Plane {
+        w: u64,
+        d: u64,
+        sx: u32,
+        sy: u32,
+    },
     BeaconPin {
         h: u64,
         r: u64,
     },
+    FlatDisc {
+        r: u64,
+        seg: u32,
+    },
+    Diamond {
+        s: u64,
+    },
+    SelectionRing {
+        ri: u64,
+        ro: u64,
+        seg: u32,
+    },
+    GizmoTranslateAxis(u8),
+    GizmoRotateAxis(u8),
+    GizmoScaleAxis(u8),
 }
 
 impl PrimitiveCacheKey {
@@ -824,6 +967,32 @@ impl PrimitiveCacheKey {
                 seg: segments,
                 anchor,
             }),
+            EarthGeometry::Ellipsoid {
+                radius_x_m,
+                radius_y_m,
+                radius_z_m,
+                segments,
+                rings,
+                anchor,
+            } => Some(Self::Ellipsoid {
+                rx: radius_x_m.to_bits(),
+                ry: radius_y_m.to_bits(),
+                rz: radius_z_m.to_bits(),
+                seg: segments,
+                rings,
+                anchor,
+            }),
+            EarthGeometry::Plane {
+                width_m,
+                depth_m,
+                subdivisions_x,
+                subdivisions_y,
+            } => Some(Self::Plane {
+                w: width_m.to_bits(),
+                d: depth_m.to_bits(),
+                sx: subdivisions_x,
+                sy: subdivisions_y,
+            }),
             EarthGeometry::BeaconPin { height_m, radius_m } => Some(Self::BeaconPin {
                 h: height_m.to_bits(),
                 r: radius_m.to_bits(),
@@ -840,6 +1009,42 @@ pub(crate) struct CompiledMeshEntry {
     pub local_aabb_max: [f32; 3],
     pub local_radius_m: f64,
     pub accent_mix: f32,
+    pub bvh: MeshBvh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum InstanceSlotKey {
+    Legacy(EarthObjectId),
+    Entity(EntityId, Option<PartId>),
+}
+
+/// Resolved pickable item yielded by [`EarthWorld::collect_pickable_items`] for exact raycasting.
+#[derive(Debug, Clone)]
+pub(crate) enum PickableItemKind {
+    Mesh {
+        mesh_id: EarthMeshId,
+        anchor_ecef: [f64; 3],
+        model_cols: [[f64; 3]; 3],
+        local_aabb_min: [f32; 3],
+        local_aabb_max: [f32; 3],
+        world_bounding_radius_m: f64,
+        geodetic: Geodetic,
+        is_marker: bool,
+        is_overlay: bool,
+    },
+    Polyline {
+        world_points: Vec<(DVec3, Geodetic, LocalFrame)>,
+        radius_m: f64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PickableSceneItem {
+    pub entity_id: EntityId,
+    pub part_id: Option<PartId>,
+    pub layer_mask: u32,
+    pub pickable: bool,
+    pub kind: PickableItemKind,
 }
 
 #[derive(Debug, Clone)]
@@ -856,7 +1061,7 @@ fn alloc_global_mesh_id() -> EarthMeshId {
     EarthMeshId(NEXT_GLOBAL_MESH_ID.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Self-contained planetary 3D object scene graph for `strata_earth`.
+/// Self-contained planetary 3D object & hierarchical geospatial scene graph for `strata_earth`.
 #[derive(Debug, Clone)]
 pub struct EarthWorld {
     next_object_id: u64,
@@ -865,8 +1070,30 @@ pub struct EarthWorld {
     pinned_meshes: HashSet<EarthMeshId>,
     primitive_cache: HashMap<PrimitiveCacheKey, EarthMeshId>,
     objects: BTreeMap<EarthObjectId, StoredObject>,
+    /// Modern hierarchical scene entities (`EntityId`).
+    entities: BTreeMap<EntityId, SceneEntity>,
+    /// Deduplicated PBR material registry (`MaterialHandle`).
+    materials: MaterialRegistry,
+    /// Dynamic mesh IDs owned by polyline / bounding-box entities `(mesh_id, state_sig)`.
+    entity_dynamic_meshes: HashMap<EntityId, (EarthMeshId, u64)>,
     cached_asset_list: Option<(u64, Arc<Vec<Arc<RetainedMeshAsset>>>)>,
     meshes_revision: u64,
+    // Incremental dirty-tracked GPU instance cache:
+    cached_instances: Vec<RetainedGeoInstance>,
+    cached_slot_keys: Vec<InstanceSlotKey>,
+    instance_slot_map: HashMap<InstanceSlotKey, usize>,
+    cached_sorted_instances: Option<Arc<Vec<RetainedGeoInstance>>>,
+    dirty_legacy: HashSet<EarthObjectId>,
+    dirty_entities: HashSet<EntityId>,
+    removed_slots: Vec<InstanceSlotKey>,
+    full_rebuild_needed: bool,
+    last_compile_morph_sig: u64,
+    last_compile_elev_on: bool,
+    last_compile_meshes_rev: u64,
+    last_compile_eye: DVec3,
+    last_compile_vp_h: f64,
+    last_compile_fov_y: f64,
+    incremental_stats: IncrementalUpdateStats,
 }
 
 impl Default for EarthWorld {
@@ -910,8 +1137,26 @@ impl EarthWorld {
             pinned_meshes: HashSet::new(),
             primitive_cache: HashMap::new(),
             objects: BTreeMap::new(),
+            entities: BTreeMap::new(),
+            materials: MaterialRegistry::new(),
+            entity_dynamic_meshes: HashMap::new(),
             cached_asset_list: None,
             meshes_revision: 1,
+            cached_instances: Vec::new(),
+            cached_slot_keys: Vec::new(),
+            instance_slot_map: HashMap::new(),
+            cached_sorted_instances: None,
+            dirty_legacy: HashSet::new(),
+            dirty_entities: HashSet::new(),
+            removed_slots: Vec::new(),
+            full_rebuild_needed: true,
+            last_compile_morph_sig: 0,
+            last_compile_elev_on: false,
+            last_compile_meshes_rev: 0,
+            last_compile_eye: DVec3::ZERO,
+            last_compile_vp_h: 0.0,
+            last_compile_fov_y: 0.0,
+            incremental_stats: IncrementalUpdateStats::default(),
         }
     }
 
@@ -923,12 +1168,30 @@ impl EarthWorld {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.objects.len()
+        self.objects.len() + self.entities.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.objects.is_empty()
+        self.objects.is_empty() && self.entities.is_empty()
+    }
+
+    /// Returns the number of hierarchical [`SceneEntity`] nodes currently in this world.
+    #[inline]
+    pub fn entity_count(&self) -> usize {
+        self.entities.len()
+    }
+
+    /// Returns the number of registered PBR materials in [`MaterialRegistry`].
+    #[inline]
+    pub fn material_count(&self) -> usize {
+        self.materials.len()
+    }
+
+    /// Returns incremental GPU instance update diagnostics.
+    #[inline]
+    pub fn incremental_update_stats(&self) -> IncrementalUpdateStats {
+        self.incremental_stats
     }
 
     /// Returns the number of compiled [`EarthMeshId`] assets currently resident in this world.
@@ -1100,12 +1363,43 @@ impl EarthWorld {
         if self.pinned_meshes.contains(&mesh_id) {
             return;
         }
-        let still_referenced = self.objects.values().any(|s| s.mesh_id == mesh_id);
+        let still_referenced = self.objects.values().any(|s| s.mesh_id == mesh_id)
+            || self.entity_dynamic_meshes.values().any(|&(m, _)| m == mesh_id)
+            || self.entities.values().any(|e| match &e.kind {
+                EntityKind::Mesh { mesh, .. } => EarthMeshId::from(*mesh) == mesh_id,
+                EntityKind::Assembly { parts } => {
+                    parts.iter().any(|p| EarthMeshId::from(p.mesh) == mesh_id)
+                }
+                EntityKind::Marker(m) => {
+                    matches!(m.style, MarkerStyle::CustomMesh(h) if EarthMeshId::from(h) == mesh_id)
+                }
+                _ => false,
+            });
         if !still_referenced && self.meshes.remove(&mesh_id).is_some() {
             self.primitive_cache.retain(|_, &mut mid| mid != mesh_id);
             self.meshes_revision = self.meshes_revision.wrapping_add(1);
             self.cached_asset_list = None;
         }
+    }
+
+    fn ensure_cached_primitive(
+        &mut self,
+        key: PrimitiveCacheKey,
+        build: impl FnOnce(u64) -> CompiledMeshEntry,
+    ) -> EarthMeshId {
+        if let Some(&existing) = self.primitive_cache.get(&key) {
+            if self.meshes.contains_key(&existing) {
+                return existing;
+            }
+        }
+        let id = alloc_global_mesh_id();
+        let entry = build(id.0);
+        self.meshes.insert(id, entry);
+        self.pinned_meshes.insert(id);
+        self.primitive_cache.insert(key, id);
+        self.meshes_revision = self.meshes_revision.wrapping_add(1);
+        self.cached_asset_list = None;
+        id
     }
 
     /// Spawns an [`EarthObject`] into the world and returns its stable [`EarthObjectId`].
@@ -1135,6 +1429,8 @@ impl EarthWorld {
                 dynamic_polyline,
             },
         );
+        self.dirty_legacy.insert(id);
+        self.cached_sorted_instances = None;
         self.revision = self.revision.wrapping_add(1);
         id
     }
@@ -1155,6 +1451,8 @@ impl EarthWorld {
     /// Mutates an [`EarthObject`] in place and increments the world revision when `id` exists.
     pub fn get_mut(&mut self, id: EarthObjectId) -> Option<&mut EarthObject> {
         if let Some(s) = self.objects.get_mut(&id) {
+            self.dirty_legacy.insert(id);
+            self.cached_sorted_instances = None;
             self.revision = self.revision.wrapping_add(1);
             Some(&mut s.object)
         } else {
@@ -1165,6 +1463,8 @@ impl EarthWorld {
     pub fn set_position(&mut self, id: EarthObjectId, position: GeoPosition) -> bool {
         if let Some(s) = self.objects.get_mut(&id) {
             s.object.position = position;
+            self.dirty_legacy.insert(id);
+            self.cached_sorted_instances = None;
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -1176,6 +1476,8 @@ impl EarthWorld {
         if let Some(s) = self.objects.get_mut(&id) {
             s.object.orientation = orientation;
             s.object.orientation_quat = None;
+            self.dirty_legacy.insert(id);
+            self.cached_sorted_instances = None;
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -1188,6 +1490,8 @@ impl EarthWorld {
     pub fn set_orientation_quat(&mut self, id: EarthObjectId, quat: [f32; 4]) -> bool {
         if let Some(s) = self.objects.get_mut(&id) {
             s.object.orientation_quat = Some(normalize_local_quat(quat));
+            self.dirty_legacy.insert(id);
+            self.cached_sorted_instances = None;
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -1206,6 +1510,8 @@ impl EarthWorld {
             s.object.position = position;
             s.object.orientation = orientation;
             s.object.orientation_quat = None;
+            self.dirty_legacy.insert(id);
+            self.cached_sorted_instances = None;
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -1224,6 +1530,8 @@ impl EarthWorld {
         if let Some(s) = self.objects.get_mut(&id) {
             s.object.position = position;
             s.object.orientation_quat = Some(normalize_local_quat(quat));
+            self.dirty_legacy.insert(id);
+            self.cached_sorted_instances = None;
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -1234,6 +1542,8 @@ impl EarthWorld {
     pub fn set_scale(&mut self, id: EarthObjectId, scale: [f64; 3]) -> bool {
         if let Some(s) = self.objects.get_mut(&id) {
             s.object.scale = scale;
+            self.dirty_legacy.insert(id);
+            self.cached_sorted_instances = None;
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -1244,6 +1554,8 @@ impl EarthWorld {
     pub fn set_material(&mut self, id: EarthObjectId, material: EarthMaterial) -> bool {
         if let Some(s) = self.objects.get_mut(&id) {
             s.object.material = material;
+            self.dirty_legacy.insert(id);
+            self.cached_sorted_instances = None;
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -1254,6 +1566,13 @@ impl EarthWorld {
     pub fn set_visible(&mut self, id: EarthObjectId, visible: bool) -> bool {
         if let Some(s) = self.objects.get_mut(&id) {
             s.object.visible = visible;
+            if visible {
+                self.dirty_legacy.insert(id);
+            } else {
+                self.removed_slots.push(InstanceSlotKey::Legacy(id));
+                self.dirty_legacy.remove(&id);
+            }
+            self.cached_sorted_instances = None;
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -1298,6 +1617,8 @@ impl EarthWorld {
             s.object.mesh_binding = ObjectMeshBinding::Inline(new_geom);
             s.dynamic_polyline = Some((points, radius_m, 0));
         }
+        self.dirty_legacy.insert(id);
+        self.cached_sorted_instances = None;
         self.revision = self.revision.wrapping_add(1);
         true
     }
@@ -1318,6 +1639,8 @@ impl EarthWorld {
             });
             s.dynamic_polyline = Some((pts, radius_m, 0));
         }
+        self.dirty_legacy.insert(id);
+        self.cached_sorted_instances = None;
         self.revision = self.revision.wrapping_add(1);
         true
     }
@@ -1345,6 +1668,8 @@ impl EarthWorld {
                     s.dynamic_polyline = Some((points.clone(), *radius_m, 0));
                     s.object.mesh_binding = ObjectMeshBinding::Inline(geometry);
                 }
+                self.dirty_legacy.insert(id);
+                self.cached_sorted_instances = None;
                 self.revision = self.revision.wrapping_add(1);
                 return true;
             }
@@ -1370,6 +1695,8 @@ impl EarthWorld {
         if old_mesh_id != new_mesh_id {
             self.evict_mesh_if_unreferenced(old_mesh_id);
         }
+        self.dirty_legacy.insert(id);
+        self.cached_sorted_instances = None;
         self.revision = self.revision.wrapping_add(1);
         true
     }
@@ -1377,6 +1704,9 @@ impl EarthWorld {
     pub fn remove(&mut self, id: EarthObjectId) -> bool {
         if let Some(removed) = self.objects.remove(&id) {
             self.evict_mesh_if_unreferenced(removed.mesh_id);
+            self.dirty_legacy.remove(&id);
+            self.removed_slots.push(InstanceSlotKey::Legacy(id));
+            self.cached_sorted_instances = None;
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -1385,24 +1715,49 @@ impl EarthWorld {
     }
 
     pub fn clear(&mut self) {
-        if !self.objects.is_empty() || !self.meshes.is_empty() {
+        if !self.objects.is_empty()
+            || !self.entities.is_empty()
+            || !self.meshes.is_empty()
+            || !self.materials.is_empty()
+        {
             self.objects.clear();
+            self.entities.clear();
+            self.entity_dynamic_meshes.clear();
+            self.materials.clear();
             self.meshes.clear();
             self.pinned_meshes.clear();
             self.primitive_cache.clear();
             self.cached_asset_list = None;
+            self.cached_instances.clear();
+            self.cached_slot_keys.clear();
+            self.instance_slot_map.clear();
+            self.cached_sorted_instances = None;
+            self.dirty_legacy.clear();
+            self.dirty_entities.clear();
+            self.removed_slots.clear();
+            self.full_rebuild_needed = true;
             self.meshes_revision = self.meshes_revision.wrapping_add(1);
             self.revision = self.revision.wrapping_add(1);
         }
     }
 
-    /// Removes all spawned objects and evicts unreferenced inline meshes while keeping
-    /// explicitly registered/pinned [`EarthMeshId`] assets resident for future instancing.
+    /// Removes all spawned objects and entities and evicts unreferenced inline meshes while keeping
+    /// explicitly registered/pinned [`EarthMeshId`]/[`MeshHandle`] and [`MaterialHandle`] assets resident.
     pub fn clear_objects_preserving_meshes(&mut self) {
-        if self.objects.is_empty() {
+        if self.objects.is_empty() && self.entities.is_empty() {
             return;
         }
         self.objects.clear();
+        self.entities.clear();
+        self.entity_dynamic_meshes.clear();
+        self.cached_instances.clear();
+        self.cached_slot_keys.clear();
+        self.instance_slot_map.clear();
+        self.cached_sorted_instances = None;
+        self.dirty_legacy.clear();
+        self.dirty_entities.clear();
+        self.removed_slots.clear();
+        self.full_rebuild_needed = true;
         let prev_mesh_len = self.meshes.len();
         self.meshes.retain(|id, _| self.pinned_meshes.contains(id));
         if self.meshes.len() != prev_mesh_len {
@@ -1418,11 +1773,925 @@ impl EarthWorld {
         self.objects.iter().map(|(&id, s)| (id, &s.object))
     }
 
-    /// Returns `true` if any visible object uses `min_pixel_size > 0.0` (requiring distance-dependent scale).
+    /// Iterates all hierarchical [`SceneEntity`] nodes in deterministic ID order.
+    pub fn iter_entities(&self) -> impl Iterator<Item = (EntityId, &SceneEntity)> {
+        self.entities.iter().map(|(&id, e)| (id, e))
+    }
+
+    // -------------------------------------------------------------------------
+    // Modern Retained Hierarchical Geospatial Scene Graph API (Pillar 2)
+    // -------------------------------------------------------------------------
+
+    /// Registers and pins a deduplicated [`MeshHandle`] from an [`EarthGeometry`] primitive or mesh.
+    pub fn register_mesh_handle(&mut self, geometry: EarthGeometry) -> MeshHandle {
+        MeshHandle::from(self.register_mesh(geometry))
+    }
+
+    /// Parses, registers, and pins a binary or ASCII `.stl` mesh asset and returns its [`MeshHandle`].
+    pub fn register_stl(
+        &mut self,
+        bytes: &[u8],
+        unit_scale_m: f64,
+        anchor: ObjectAnchor,
+    ) -> Result<MeshHandle, String> {
+        let parsed = crate::mesh_io::parse_stl_mesh(bytes)?;
+        let id = alloc_global_mesh_id();
+        let entry = build_glb_mesh_entry(id.0, 1, parsed, unit_scale_m, anchor);
+        self.meshes.insert(id, entry);
+        self.pinned_meshes.insert(id);
+        self.meshes_revision = self.meshes_revision.wrapping_add(1);
+        self.cached_asset_list = None;
+        Ok(MeshHandle::from(id))
+    }
+
+    /// Parses, registers, and pins a Wavefront `.obj` mesh asset and returns its [`MeshHandle`].
+    pub fn register_obj(
+        &mut self,
+        obj_text: &str,
+        y_up: bool,
+        unit_scale_m: f64,
+        anchor: ObjectAnchor,
+    ) -> Result<MeshHandle, String> {
+        let parsed = crate::mesh_io::parse_obj_mesh(obj_text, y_up)?;
+        let id = alloc_global_mesh_id();
+        let entry = build_glb_mesh_entry(id.0, 1, parsed, unit_scale_m, anchor);
+        self.meshes.insert(id, entry);
+        self.pinned_meshes.insert(id);
+        self.meshes_revision = self.meshes_revision.wrapping_add(1);
+        self.cached_asset_list = None;
+        Ok(MeshHandle::from(id))
+    }
+
+    /// Parses, registers, and pins a glTF 2.0 `.glb` asset, returning deduplicated [`MeshHandle`]
+    /// and [`MaterialHandle`].
+    pub fn register_glb_handle(
+        &mut self,
+        bytes: &[u8],
+        unit_scale_m: f64,
+        anchor: ObjectAnchor,
+    ) -> Result<(MeshHandle, MaterialHandle), String> {
+        let (mid, mat) = self.register_glb_with_material(bytes, unit_scale_m, anchor)?;
+        let mh = self.materials.register_dedup(PbrMaterial::from(mat));
+        Ok((MeshHandle::from(mid), mh))
+    }
+
+    /// Parses, registers, and pins a JSON `.gltf` asset (with embedded base64 buffer or optional
+    /// external binary slice), returning [`MeshHandle`] and [`MaterialHandle`].
+    pub fn register_gltf_json(
+        &mut self,
+        gltf_json: &str,
+        external_bin: Option<&[u8]>,
+        unit_scale_m: f64,
+        anchor: ObjectAnchor,
+    ) -> Result<(MeshHandle, MaterialHandle), String> {
+        let parsed = crate::mesh_io::parse_gltf_json_mesh(gltf_json, external_bin)?;
+        let mat = extract_glb_material(&parsed);
+        let id = alloc_global_mesh_id();
+        let entry = build_glb_mesh_entry(id.0, 1, parsed, unit_scale_m, anchor);
+        self.meshes.insert(id, entry);
+        self.pinned_meshes.insert(id);
+        self.meshes_revision = self.meshes_revision.wrapping_add(1);
+        self.cached_asset_list = None;
+        let mh = self.materials.register_dedup(PbrMaterial::from(mat));
+        Ok((MeshHandle::from(id), mh))
+    }
+
+    /// Registers a deduplicated [`PbrMaterial`] and returns its shared [`MaterialHandle`].
+    pub fn register_material(&mut self, material: PbrMaterial) -> MaterialHandle {
+        self.materials.register_dedup(material)
+    }
+
+    /// Registers a unique mutable [`PbrMaterial`] handle (not merged with identical materials).
+    pub fn register_material_unique(&mut self, material: PbrMaterial) -> MaterialHandle {
+        self.materials.register_unique(material)
+    }
+
+    /// Reads a registered [`PbrMaterial`] by handle.
+    #[inline]
+    pub fn material(&self, handle: MaterialHandle) -> Option<&PbrMaterial> {
+        self.materials.get(handle)
+    }
+
+    /// Updates a registered [`PbrMaterial`] in place, marking only entities referencing `handle`
+    /// dirty for incremental GPU buffer updates.
+    pub fn update_material(&mut self, handle: MaterialHandle, material: PbrMaterial) -> bool {
+        if !self.materials.update(handle, material) {
+            return false;
+        }
+        let affected: Vec<EntityId> = self
+            .entities
+            .iter()
+            .filter_map(|(&eid, ent)| {
+                let uses = match &ent.kind {
+                    EntityKind::Group => false,
+                    EntityKind::Mesh { material: m, .. } => *m == handle,
+                    EntityKind::Assembly { parts } => parts.iter().any(|p| p.material == handle),
+                    EntityKind::Polyline(p) => p.material == handle,
+                    EntityKind::Marker(m) => m.material == handle,
+                    EntityKind::Overlay(ov) => match ov {
+                        GeoOverlayPrimitive::SelectionRing { material: m, .. } => *m == handle,
+                        GeoOverlayPrimitive::BoundingBoxHighlight { material: m, .. } => {
+                            *m == handle
+                        }
+                        GeoOverlayPrimitive::TransformGizmo {
+                            x_material,
+                            y_material,
+                            z_material,
+                            ..
+                        } => *x_material == handle || *y_material == handle || *z_material == handle,
+                    },
+                };
+                if uses {
+                    Some(eid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for eid in affected {
+            self.dirty_entities.insert(eid);
+        }
+        self.cached_sorted_instances = None;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Spawns a hierarchical [`SceneEntity`] with `transform` and `kind`.
+    pub fn spawn_entity(&mut self, transform: GeoTransform, kind: EntityKind) -> EntityId {
+        let id = EntityId(self.next_object_id);
+        self.next_object_id += 1;
+        let entity = SceneEntity {
+            id,
+            name: None,
+            parent: None,
+            children: Vec::new(),
+            transform,
+            kind,
+            visible: true,
+            pickable: true,
+            layer_mask: DEFAULT_ENTITY_LAYER_MASK,
+            cast_shadows: true,
+            receive_shadows: true,
+            min_pixel_size: 0.0,
+            label: None,
+        };
+        self.entities.insert(id, entity);
+        self.dirty_entities.insert(id);
+        self.cached_sorted_instances = None;
+        self.revision = self.revision.wrapping_add(1);
+        id
+    }
+
+    /// Spawns a transform-only group container entity (no mesh).
+    pub fn spawn_group(&mut self, transform: GeoTransform) -> EntityId {
+        self.spawn_entity(transform, EntityKind::Group)
+    }
+
+    /// Spawns an instanced mesh entity referencing deduplicated [`MeshHandle`] and [`MaterialHandle`].
+    pub fn spawn_mesh(
+        &mut self,
+        transform: GeoTransform,
+        mesh: MeshHandle,
+        material: MaterialHandle,
+    ) -> EntityId {
+        self.spawn_entity(transform, EntityKind::Mesh { mesh, material })
+    }
+
+    /// Spawns a multi-part articulated assembly entity whose sub-parts update via local transforms.
+    pub fn spawn_assembly(&mut self, transform: GeoTransform, parts: Vec<EntityPart>) -> EntityId {
+        self.spawn_entity(transform, EntityKind::Assembly { parts })
+    }
+
+    /// Spawns a screen-space-consistent / great-circle / terrain-draped [`GeoPolyline`] entity.
+    pub fn spawn_polyline(&mut self, polyline: GeoPolyline) -> EntityId {
+        let tf = polyline
+            .points
+            .first()
+            .copied()
+            .map(GeoTransform::from_geo_position)
+            .unwrap_or_default();
+        self.spawn_entity(tf, EntityKind::Polyline(polyline))
+    }
+
+    /// Spawns a ground-flush 2D / 3D-anchored [`GeoMarker`] pin entity.
+    pub fn spawn_marker(&mut self, transform: GeoTransform, marker: GeoMarker) -> EntityId {
+        self.spawn_entity(transform, EntityKind::Marker(marker))
+    }
+
+    /// Spawns a native screen-space-consistent selection ring overlay.
+    pub fn spawn_selection_ring(
+        &mut self,
+        transform: GeoTransform,
+        inner_radius_m: f64,
+        outer_radius_m: f64,
+        material: MaterialHandle,
+    ) -> EntityId {
+        self.spawn_entity(
+            transform,
+            EntityKind::Overlay(GeoOverlayPrimitive::SelectionRing {
+                inner_radius_m,
+                outer_radius_m,
+                segments: 48,
+                screen_thickness_px: 2.5,
+                material,
+            }),
+        )
+    }
+
+    /// Spawns a native 12-edge 3D wireframe bounding-box highlight overlay.
+    pub fn spawn_bounding_box(
+        &mut self,
+        transform: GeoTransform,
+        half_extents_m: [f64; 3],
+        material: MaterialHandle,
+    ) -> EntityId {
+        self.spawn_entity(
+            transform,
+            EntityKind::Overlay(GeoOverlayPrimitive::BoundingBoxHighlight {
+                half_extents_m,
+                line_thickness_px: 2.0,
+                min_line_m: 0.05,
+                material,
+            }),
+        )
+    }
+
+    /// Spawns a native interactive 3-axis transform gizmo (`PartId::GIZMO_X/Y/Z`).
+    pub fn spawn_transform_gizmo(
+        &mut self,
+        transform: GeoTransform,
+        mode: GizmoMode,
+        x_material: MaterialHandle,
+        y_material: MaterialHandle,
+        z_material: MaterialHandle,
+    ) -> EntityId {
+        self.spawn_entity(
+            transform,
+            EntityKind::Overlay(GeoOverlayPrimitive::TransformGizmo {
+                mode,
+                size_px: 72.0,
+                min_size_m: 2.0,
+                active_axis: None,
+                x_material,
+                y_material,
+                z_material,
+            }),
+        )
+    }
+
+    #[inline]
+    pub fn entity(&self, id: EntityId) -> Option<&SceneEntity> {
+        self.entities.get(&id)
+    }
+
+    fn collect_subtree_ids(&self, root: EntityId, out: &mut Vec<EntityId>) {
+        out.push(root);
+        if let Some(ent) = self.entities.get(&root) {
+            for &child in &ent.children {
+                self.collect_subtree_ids(child, out);
+            }
+        }
+    }
+
+    fn mark_entity_subtree_dirty(&mut self, root: EntityId) {
+        let mut stack = vec![root];
+        while let Some(eid) = stack.pop() {
+            if self.dirty_entities.insert(eid) {
+                if let Some(ent) = self.entities.get(&eid) {
+                    for &c in &ent.children {
+                        stack.push(c);
+                    }
+                }
+            }
+        }
+        self.cached_sorted_instances = None;
+    }
+
+    /// Reparents `child` under `parent` (or detaches to root when `None`), rejecting cycles.
+    pub fn set_parent(&mut self, child: EntityId, parent: Option<EntityId>) -> bool {
+        if !self.entities.contains_key(&child) {
+            return false;
+        }
+        if let Some(p) = parent {
+            if p == child || !self.entities.contains_key(&p) {
+                return false;
+            }
+            // Cycle check: walk up from p; must never encounter child.
+            let mut cur = Some(p);
+            let mut depth = 0usize;
+            while let Some(cid) = cur {
+                if cid == child || depth > self.entities.len() {
+                    return false;
+                }
+                cur = self.entities.get(&cid).and_then(|e| e.parent);
+                depth += 1;
+            }
+        }
+        let old_parent = self.entities.get(&child).and_then(|e| e.parent);
+        if old_parent == parent {
+            return true;
+        }
+        if let Some(op) = old_parent {
+            if let Some(p_ent) = self.entities.get_mut(&op) {
+                p_ent.children.retain(|&c| c != child);
+            }
+        }
+        if let Some(ent) = self.entities.get_mut(&child) {
+            ent.parent = parent;
+        }
+        if let Some(np) = parent {
+            if let Some(p_ent) = self.entities.get_mut(&np) {
+                if !p_ent.children.contains(&child) {
+                    p_ent.children.push(child);
+                }
+            }
+        }
+        self.mark_entity_subtree_dirty(child);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Removes `id` and all of its descendants from the scene graph cleanly.
+    pub fn remove_entity(&mut self, id: EntityId) -> bool {
+        if !self.entities.contains_key(&id) {
+            return false;
+        }
+        if let Some(parent) = self.entities.get(&id).and_then(|e| e.parent) {
+            if let Some(p_ent) = self.entities.get_mut(&parent) {
+                p_ent.children.retain(|&c| c != id);
+            }
+        }
+        let mut to_remove = Vec::new();
+        self.collect_subtree_ids(id, &mut to_remove);
+        for eid in to_remove {
+            if let Some(removed) = self.entities.remove(&eid) {
+                self.dirty_entities.remove(&eid);
+                self.queue_entity_slot_removals(eid, &removed.kind);
+                if let Some((dyn_mid, _)) = self.entity_dynamic_meshes.remove(&eid) {
+                    self.evict_mesh_if_unreferenced(dyn_mid);
+                }
+            }
+        }
+        self.cached_sorted_instances = None;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    fn queue_entity_slot_removals(&mut self, eid: EntityId, kind: &EntityKind) {
+        match kind {
+            EntityKind::Group => {}
+            EntityKind::Assembly { parts } => {
+                for p in parts {
+                    self.removed_slots
+                        .push(InstanceSlotKey::Entity(eid, Some(p.id)));
+                }
+            }
+            EntityKind::Overlay(GeoOverlayPrimitive::TransformGizmo { .. }) => {
+                self.removed_slots
+                    .push(InstanceSlotKey::Entity(eid, Some(PartId::GIZMO_X)));
+                self.removed_slots
+                    .push(InstanceSlotKey::Entity(eid, Some(PartId::GIZMO_Y)));
+                self.removed_slots
+                    .push(InstanceSlotKey::Entity(eid, Some(PartId::GIZMO_Z)));
+            }
+            _ => {
+                self.removed_slots.push(InstanceSlotKey::Entity(eid, None));
+            }
+        }
+    }
+
+    pub fn set_entity_transform(&mut self, id: EntityId, transform: GeoTransform) -> bool {
+        if let Some(ent) = self.entities.get_mut(&id) {
+            ent.transform = transform;
+            self.mark_entity_subtree_dirty(id);
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_entity_visible(&mut self, id: EntityId, visible: bool) -> bool {
+        if let Some(ent) = self.entities.get_mut(&id) {
+            if ent.visible == visible {
+                return true;
+            }
+            ent.visible = visible;
+            self.mark_entity_subtree_dirty(id);
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_entity_pickable(&mut self, id: EntityId, pickable: bool) -> bool {
+        if let Some(ent) = self.entities.get_mut(&id) {
+            ent.pickable = pickable;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_entity_layer_mask(&mut self, id: EntityId, layer_mask: u32) -> bool {
+        if let Some(ent) = self.entities.get_mut(&id) {
+            ent.layer_mask = layer_mask;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_entity_name(&mut self, id: EntityId, name: Option<String>) -> bool {
+        if let Some(ent) = self.entities.get_mut(&id) {
+            ent.name = name;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_entity_label(&mut self, id: EntityId, label: Option<String>) -> bool {
+        if let Some(ent) = self.entities.get_mut(&id) {
+            ent.label = label;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_entity_min_pixel_size(&mut self, id: EntityId, min_px: f32) -> bool {
+        if let Some(ent) = self.entities.get_mut(&id) {
+            ent.min_pixel_size = min_px.max(0.0);
+            self.dirty_entities.insert(id);
+            self.cached_sorted_instances = None;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_entity_material(&mut self, id: EntityId, material: MaterialHandle) -> bool {
+        let Some(ent) = self.entities.get_mut(&id) else {
+            return false;
+        };
+        match &mut ent.kind {
+            EntityKind::Mesh { material: m, .. } => *m = material,
+            EntityKind::Polyline(p) => p.material = material,
+            EntityKind::Marker(m) => m.material = material,
+            EntityKind::Overlay(GeoOverlayPrimitive::SelectionRing { material: m, .. }) => {
+                *m = material
+            }
+            EntityKind::Overlay(GeoOverlayPrimitive::BoundingBoxHighlight {
+                material: m, ..
+            }) => *m = material,
+            _ => return false,
+        }
+        self.dirty_entities.insert(id);
+        self.cached_sorted_instances = None;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Updates waypoints of a [`EntityKind::Polyline`] entity in place.
+    pub fn set_entity_polyline_points(&mut self, id: EntityId, points: Vec<GeoPosition>) -> bool {
+        let Some(ent) = self.entities.get_mut(&id) else {
+            return false;
+        };
+        if let EntityKind::Polyline(ref mut poly) = ent.kind {
+            if let Some(first) = points.first() {
+                ent.transform = GeoTransform::from_geo_position(*first);
+            }
+            poly.points = points;
+            if let Some((_, sig)) = self.entity_dynamic_meshes.get_mut(&id) {
+                *sig = 0;
+            }
+            self.dirty_entities.insert(id);
+            self.cached_sorted_instances = None;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates a single articulated sub-part's local transform inside an [`EntityKind::Assembly`]
+    /// in place without spawning or replacing flat objects.
+    pub fn set_part_transform(
+        &mut self,
+        entity_id: EntityId,
+        part_id: PartId,
+        local_offset_m: [f64; 3],
+        local_rotation: GeoRotation,
+        local_scale: [f64; 3],
+    ) -> bool {
+        let Some(ent) = self.entities.get_mut(&entity_id) else {
+            return false;
+        };
+        let EntityKind::Assembly { ref mut parts } = ent.kind else {
+            return false;
+        };
+        let Some(part) = parts.iter_mut().find(|p| p.id == part_id) else {
+            return false;
+        };
+        part.local_offset_m = local_offset_m;
+        part.local_rotation = local_rotation;
+        part.local_scale = local_scale;
+        self.dirty_entities.insert(entity_id);
+        self.cached_sorted_instances = None;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn set_part_visible(
+        &mut self,
+        entity_id: EntityId,
+        part_id: PartId,
+        visible: bool,
+    ) -> bool {
+        let Some(ent) = self.entities.get_mut(&entity_id) else {
+            return false;
+        };
+        let EntityKind::Assembly { ref mut parts } = ent.kind else {
+            return false;
+        };
+        let Some(part) = parts.iter_mut().find(|p| p.id == part_id) else {
+            return false;
+        };
+        part.visible = visible;
+        self.dirty_entities.insert(entity_id);
+        self.cached_sorted_instances = None;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn set_part_material(
+        &mut self,
+        entity_id: EntityId,
+        part_id: PartId,
+        material: MaterialHandle,
+    ) -> bool {
+        let Some(ent) = self.entities.get_mut(&entity_id) else {
+            return false;
+        };
+        let EntityKind::Assembly { ref mut parts } = ent.kind else {
+            return false;
+        };
+        let Some(part) = parts.iter_mut().find(|p| p.id == part_id) else {
+            return false;
+        };
+        part.material = material;
+        self.dirty_entities.insert(entity_id);
+        self.cached_sorted_instances = None;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn set_gizmo_active_axis(
+        &mut self,
+        entity_id: EntityId,
+        active_axis: Option<GizmoAxis>,
+    ) -> bool {
+        let Some(ent) = self.entities.get_mut(&entity_id) else {
+            return false;
+        };
+        if let EntityKind::Overlay(GeoOverlayPrimitive::TransformGizmo {
+            active_axis: ref mut cur,
+            ..
+        }) = ent.kind
+        {
+            *cur = active_axis;
+            self.dirty_entities.insert(entity_id);
+            self.cached_sorted_instances = None;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_gizmo_mode(&mut self, entity_id: EntityId, mode: GizmoMode) -> bool {
+        let Some(ent) = self.entities.get_mut(&entity_id) else {
+            return false;
+        };
+        if let EntityKind::Overlay(GeoOverlayPrimitive::TransformGizmo {
+            mode: ref mut cur,
+            ..
+        }) = ent.kind
+        {
+            *cur = mode;
+            self.dirty_entities.insert(entity_id);
+            self.cached_sorted_instances = None;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resolves the live world transform and inherited visibility/pickability/layer flags of
+    /// hierarchical entity `id` under the active surface morph & DEM sampler.
+    pub fn resolve_entity_world_transform(
+        &self,
+        id: EntityId,
+        camera_eye_ecef: DVec3,
+        elevation_enabled: bool,
+        morph: SurfaceMorphParams,
+        dem_sampler: &dyn Fn(f64, f64) -> f64,
+    ) -> Option<ResolvedEntityWorldTransform> {
+        // Walk ancestry chain root-first (bounded to prevent any hypothetical loop).
+        let mut chain = Vec::with_capacity(8);
+        let mut cur = Some(id);
+        let max_depth = self.entities.len().max(1);
+        while let Some(eid) = cur {
+            if chain.len() > max_depth {
+                return None;
+            }
+            let ent = self.entities.get(&eid)?;
+            chain.push(ent);
+            cur = ent.parent;
+        }
+        chain.reverse();
+
+        let map_2d = morph.map_2d_morph.clamp(0.0, 1.0);
+        let is_canon_2d = crate::geodesy::is_canonical_2d_morph(map_2d)
+            && morph.flat_blend >= crate::geodesy::CANONICAL_2D_MORPH_THRESHOLD;
+        let world_circ = 2.0 * std::f64::consts::PI * crate::geodesy::wgs84::A;
+
+        let mut parent_res: Option<(ResolvedEntityWorldTransform, LocalFrame)> = None;
+
+        for ent in chain {
+            let eff_vis = ent.visible
+                && parent_res
+                    .as_ref()
+                    .map(|(p, _)| p.effective_visible)
+                    .unwrap_or(true);
+            let eff_pick = ent.pickable
+                && parent_res
+                    .as_ref()
+                    .map(|(p, _)| p.effective_pickable)
+                    .unwrap_or(true);
+            let eff_layer = if ent.layer_mask == 0 {
+                parent_res
+                    .as_ref()
+                    .map(|(p, _)| p.effective_layer_mask)
+                    .unwrap_or(DEFAULT_ENTITY_LAYER_MASK)
+            } else {
+                ent.layer_mask
+            };
+
+            let is_marker_or_overlay = matches!(
+                ent.kind,
+                EntityKind::Marker(_) | EntityKind::Overlay(_) | EntityKind::Polyline(_)
+            );
+            let local_rs = local_rot_scale_mat3(ent.transform.rotation, ent.transform.scale);
+
+            let (resolved, frame) = match ent.transform.position {
+                GeoPositionAnchor::AbsoluteMsl(geo) => {
+                    let terr = if elevation_enabled {
+                        dem_sampler(geo.lat_deg, geo.lon_deg)
+                    } else {
+                        0.0
+                    };
+                    let (mut anchor, frame) = project_morphed_point_and_frame(
+                        geo.lat_deg,
+                        geo.lon_deg,
+                        geo.height_m,
+                        morph,
+                    );
+                    if is_canon_2d {
+                        let delta_e = camera_eye_ecef.sub(anchor).dot(frame.east);
+                        let wrap_shift = (delta_e / world_circ).round();
+                        if wrap_shift.abs() > 0.5 {
+                            anchor = anchor.add(frame.east.scale(wrap_shift * world_circ));
+                        }
+                        if is_marker_or_overlay {
+                            anchor = anchor.add(frame.up.scale(0.05));
+                        }
+                    } else if map_2d > 1e-5 && !is_marker_or_overlay {
+                        let lift_m = (2.0 + geo.height_m.max(0.0) * 0.02) * map_2d;
+                        anchor = anchor.add(frame.up.scale(lift_m));
+                    }
+                    let frame_cols = [
+                        [frame.east.x, frame.east.y, frame.east.z],
+                        [frame.north.x, frame.north.y, frame.north.z],
+                        [frame.up.x, frame.up.y, frame.up.z],
+                    ];
+                    let model_cols = mat3_mul(frame_cols, local_rs);
+                    (
+                        ResolvedEntityWorldTransform {
+                            entity_id: ent.id,
+                            part_id: None,
+                            geodetic: geo,
+                            terrain_elevation_m: terr,
+                            anchor_ecef: [anchor.x, anchor.y, anchor.z],
+                            model_cols,
+                            effective_visible: eff_vis,
+                            effective_pickable: eff_pick,
+                            effective_layer_mask: eff_layer,
+                        },
+                        frame,
+                    )
+                }
+                GeoPositionAnchor::AboveTerrain {
+                    lat_deg,
+                    lon_deg,
+                    altitude_agl_m,
+                } => {
+                    let terr = if elevation_enabled {
+                        dem_sampler(lat_deg, lon_deg)
+                    } else {
+                        0.0
+                    };
+                    let alt_m = terr + altitude_agl_m;
+                    let (mut anchor, frame) =
+                        project_morphed_point_and_frame(lat_deg, lon_deg, alt_m, morph);
+                    if is_canon_2d {
+                        let delta_e = camera_eye_ecef.sub(anchor).dot(frame.east);
+                        let wrap_shift = (delta_e / world_circ).round();
+                        if wrap_shift.abs() > 0.5 {
+                            anchor = anchor.add(frame.east.scale(wrap_shift * world_circ));
+                        }
+                        if is_marker_or_overlay {
+                            anchor = anchor.add(frame.up.scale(0.05));
+                        }
+                    } else if map_2d > 1e-5 && !is_marker_or_overlay {
+                        let lift_m = (2.0 + alt_m.max(0.0) * 0.02) * map_2d;
+                        anchor = anchor.add(frame.up.scale(lift_m));
+                    }
+                    let frame_cols = [
+                        [frame.east.x, frame.east.y, frame.east.z],
+                        [frame.north.x, frame.north.y, frame.north.z],
+                        [frame.up.x, frame.up.y, frame.up.z],
+                    ];
+                    let model_cols = mat3_mul(frame_cols, local_rs);
+                    (
+                        ResolvedEntityWorldTransform {
+                            entity_id: ent.id,
+                            part_id: None,
+                            geodetic: Geodetic::new(lat_deg, lon_deg, alt_m),
+                            terrain_elevation_m: terr,
+                            anchor_ecef: [anchor.x, anchor.y, anchor.z],
+                            model_cols,
+                            effective_visible: eff_vis,
+                            effective_pickable: eff_pick,
+                            effective_layer_mask: eff_layer,
+                        },
+                        frame,
+                    )
+                }
+                GeoPositionAnchor::RelativeToParent {
+                    east_m,
+                    north_m,
+                    up_m,
+                } => {
+                    if let Some((ref p_res, p_frame)) = parent_res {
+                        let p_anchor = DVec3::new(
+                            p_res.anchor_ecef[0],
+                            p_res.anchor_ecef[1],
+                            p_res.anchor_ecef[2],
+                        );
+                        let offset_world =
+                            mat3_transform_vec(p_res.model_cols, [east_m, north_m, up_m]);
+                        let anchor = p_anchor.add(offset_world);
+                        let model_cols = mat3_mul(p_res.model_cols, local_rs);
+                        let geo = resolve_relative_geodetic(
+                            p_res.geodetic,
+                            p_res.model_cols,
+                            p_frame,
+                            [east_m, north_m, up_m],
+                        );
+                        let terr = if elevation_enabled {
+                            dem_sampler(geo.lat_deg, geo.lon_deg)
+                        } else {
+                            0.0
+                        };
+                        (
+                            ResolvedEntityWorldTransform {
+                                entity_id: ent.id,
+                                part_id: None,
+                                geodetic: geo,
+                                terrain_elevation_m: terr,
+                                anchor_ecef: [anchor.x, anchor.y, anchor.z],
+                                model_cols,
+                                effective_visible: eff_vis,
+                                effective_pickable: eff_pick,
+                                effective_layer_mask: eff_layer,
+                            },
+                            p_frame,
+                        )
+                    } else {
+                        let geo = crate::geodesy::offset_geodetic_enu_m(
+                            Geodetic::new(0.0, 0.0, 0.0),
+                            east_m,
+                            north_m,
+                            up_m,
+                        );
+                        let (anchor, frame) = project_morphed_point_and_frame(
+                            geo.lat_deg,
+                            geo.lon_deg,
+                            geo.height_m,
+                            morph,
+                        );
+                        let frame_cols = [
+                            [frame.east.x, frame.east.y, frame.east.z],
+                            [frame.north.x, frame.north.y, frame.north.z],
+                            [frame.up.x, frame.up.y, frame.up.z],
+                        ];
+                        let model_cols = mat3_mul(frame_cols, local_rs);
+                        (
+                            ResolvedEntityWorldTransform {
+                                entity_id: ent.id,
+                                part_id: None,
+                                geodetic: geo,
+                                terrain_elevation_m: 0.0,
+                                anchor_ecef: [anchor.x, anchor.y, anchor.z],
+                                model_cols,
+                                effective_visible: eff_vis,
+                                effective_pickable: eff_pick,
+                                effective_layer_mask: eff_layer,
+                            },
+                            frame,
+                        )
+                    }
+                }
+            };
+            parent_res = Some((resolved, frame));
+        }
+
+        parent_res.map(|(r, _)| r)
+    }
+
+    /// Resolves the live geodetic coordinate of an entity (or legacy [`EarthObjectId`]), used by
+    /// [`crate::controller::EarthCameraController::focus_target`].
+    pub fn entity_world_geodetic(
+        &self,
+        id: EntityId,
+        elevation_enabled: bool,
+        morph: SurfaceMorphParams,
+        dem_sampler: &dyn Fn(f64, f64) -> f64,
+    ) -> Option<Geodetic> {
+        if self.entities.contains_key(&id) {
+            return self
+                .resolve_entity_world_transform(id, DVec3::ZERO, elevation_enabled, morph, dem_sampler)
+                .map(|r| r.geodetic);
+        }
+        let oid = EarthObjectId(id.0);
+        if let Some(stored) = self.objects.get(&oid) {
+            let p = stored.object.position;
+            let terr = match p.altitude_mode {
+                AltitudeMode::Terrain if elevation_enabled => dem_sampler(p.lat_deg, p.lon_deg),
+                _ => 0.0,
+            };
+            let h = p.resolve_height_m(elevation_enabled, terr);
+            return Some(Geodetic::new(p.lat_deg, p.lon_deg, h));
+        }
+        None
+    }
+
+    /// Resolves the world-space transform of a specific articulated sub-part `part_id` within
+    /// an [`EntityKind::Assembly`] entity, composing nested `parent_part` kinematic chains.
+    pub fn resolve_entity_part_transform(
+        &self,
+        entity_id: EntityId,
+        part_id: PartId,
+        camera_eye_ecef: DVec3,
+        elevation_enabled: bool,
+        morph: SurfaceMorphParams,
+        dem_sampler: &dyn Fn(f64, f64) -> f64,
+    ) -> Option<ResolvedEntityWorldTransform> {
+        let ent = self.entities.get(&entity_id)?;
+        let EntityKind::Assembly { ref parts } = ent.kind else {
+            return None;
+        };
+        let root_tf = self.resolve_entity_world_transform(
+            entity_id,
+            camera_eye_ecef,
+            elevation_enabled,
+            morph,
+            dem_sampler,
+        )?;
+        resolve_assembly_part_world(&root_tf, parts, part_id)
+    }
+
+    /// Returns `true` if any visible object or entity uses distance-dependent screen sizing.
     pub fn has_pixel_sized_objects(&self) -> bool {
-        self.objects
+        let legacy_px = self
+            .objects
             .values()
-            .any(|s| s.object.visible && s.object.min_pixel_size > 0.0)
+            .any(|s| s.object.visible && s.object.min_pixel_size > 0.0);
+        if legacy_px {
+            return true;
+        }
+        self.entities
+            .values()
+            .any(|e| e.visible && entity_is_screen_sized(e))
     }
 
     /// Evaluates the exact world transform for a single [`EarthObjectId`] under the given
@@ -1482,85 +2751,61 @@ impl EarthWorld {
         })
     }
 
-    /// Compiles all visible objects into GPU-ready shared [`RetainedMeshAsset`]s and hardware
-    /// [`RetainedGeoInstance`]s.
-    ///
-    /// - Rigid meshes upload once and are never rebuilt on camera motion, morphing, or heightmap toggles.
-    /// - [`AltitudeMode::Terrain`] evaluates live against `dem_sampler` when `elevation_enabled == true`,
-    ///   and immediately resolves to `0.0 + altitude_m` (exact sea-level offset) when `elevation_enabled == false`.
-    pub fn compile_retained(
-        &mut self,
+    /// Looks up a compiled mesh entry (including its local [`MeshBvh`]) by ID.
+    #[inline]
+    pub(crate) fn compiled_mesh(&self, id: EarthMeshId) -> Option<&CompiledMeshEntry> {
+        self.meshes.get(&id)
+    }
+
+    /// Collects all visible objects and hierarchical scene entities/parts/polylines/markers/overlays
+    /// with their resolved world transforms and effective layer/pickable flags for exact raycasting.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn collect_pickable_items(
+        &self,
         camera_eye_ecef: DVec3,
         viewport_h: f64,
         fov_y_deg: f64,
         elevation_enabled: bool,
         morph: SurfaceMorphParams,
         dem_sampler: &dyn Fn(f64, f64) -> f64,
-    ) -> (
-        Arc<Vec<Arc<RetainedMeshAsset>>>,
-        Arc<Vec<RetainedGeoInstance>>,
-    ) {
-        if self.objects.is_empty() {
-            return (Arc::default(), Arc::default());
-        }
+    ) -> Vec<PickableSceneItem> {
+        let mut out = Vec::with_capacity(self.objects.len() + self.entities.len());
+        let map_2d = morph.map_2d_morph.clamp(0.0, 1.0);
+        let is_canon_2d = crate::geodesy::is_canonical_2d_morph(map_2d)
+            && morph.flat_blend >= crate::geodesy::CANONICAL_2D_MORPH_THRESHOLD;
 
-        // Rebuild dynamic multi-point polylines only when their resolved waypoint positions change.
-        let mut polylines_dirty = false;
-        let poly_updates: Vec<(EarthMeshId, Vec<GeoPosition>, f64, u64)> = self
-            .objects
-            .values_mut()
-            .filter_map(|stored| {
-                if !stored.object.visible {
-                    return None;
-                }
-                let (pts, radius_m, last_sig) = stored.dynamic_polyline.as_mut()?;
-                let sig =
-                    polyline_state_hash(pts, *radius_m, elevation_enabled, morph, dem_sampler);
-                if *last_sig == sig {
-                    return None;
-                }
-                *last_sig = sig;
-                Some((stored.mesh_id, pts.clone(), *radius_m, sig))
-            })
-            .collect();
-
-        for (mesh_id, pts, radius_m, _sig) in poly_updates {
-            let prev_rev = self
-                .meshes
-                .get(&mesh_id)
-                .map(|m| m.asset.revision)
-                .unwrap_or(1);
-            let entry = build_polyline_world_mesh(
-                mesh_id.0,
-                prev_rev.wrapping_add(1),
-                &pts,
-                radius_m,
-                elevation_enabled,
-                morph,
-                dem_sampler,
-            );
-            self.meshes.insert(mesh_id, entry);
-            polylines_dirty = true;
-        }
-        if polylines_dirty {
-            self.meshes_revision = self.meshes_revision.wrapping_add(1);
-            self.cached_asset_list = None;
-        }
-
-        let assets = match &self.cached_asset_list {
-            Some((rev, arc)) if *rev == self.meshes_revision => Arc::clone(arc),
-            _ => {
-                let list: Vec<Arc<RetainedMeshAsset>> =
-                    self.meshes.values().map(|m| Arc::clone(&m.asset)).collect();
-                let arc = Arc::new(list);
-                self.cached_asset_list = Some((self.meshes_revision, Arc::clone(&arc)));
-                arc
-            }
-        };
-
-        let mut instances = Vec::with_capacity(self.objects.len());
+        // 1. Legacy EarthObjects
         for (&id, stored) in &self.objects {
             if !stored.object.visible {
+                continue;
+            }
+            if let Some((ref pts, radius_m, _)) = stored.dynamic_polyline {
+                let poly = GeoPolyline {
+                    points: pts.clone(),
+                    width: PolylineWidth::WorldMeters(radius_m * 2.0),
+                    great_circle: false,
+                    drape_to_terrain: false,
+                    terrain_offset_m: 0.0,
+                    max_segment_length_m: 0.0,
+                    material: MaterialHandle(0),
+                };
+                let world_points = evaluate_polyline_world_points(
+                    &poly,
+                    camera_eye_ecef,
+                    elevation_enabled,
+                    morph,
+                    dem_sampler,
+                );
+                out.push(PickableSceneItem {
+                    entity_id: EntityId::from(id),
+                    part_id: None,
+                    layer_mask: DEFAULT_ENTITY_LAYER_MASK,
+                    pickable: stored.object.pickable,
+                    kind: PickableItemKind::Polyline {
+                        world_points,
+                        radius_m: radius_m.max(0.05),
+                    },
+                });
                 continue;
             }
             let Some(mesh) = self.meshes.get(&stored.mesh_id) else {
@@ -1577,53 +2822,1136 @@ impl EarthWorld {
                 morph,
                 dem_sampler,
             );
-            let mat = &stored.object.material;
-            let base_color = [mat.color.r(), mat.color.g(), mat.color.b(), mat.color.a()];
-            let emissive_scale = mat.emissive.a();
-            let emissive_rgb = [
-                mat.emissive.r() * emissive_scale,
-                mat.emissive.g() * emissive_scale,
-                mat.emissive.b() * emissive_scale,
-            ];
-            let accent_mix = stored
-                .object
-                .geometry()
-                .map(|g| g.default_accent_mix())
-                .unwrap_or(mesh.accent_mix);
-
-            instances.push(RetainedGeoInstance {
-                mesh_id: stored.mesh_id.0,
-                anchor_ecef: tf.anchor_ecef,
-                model_cols: [
-                    [
-                        tf.model_cols[0][0] as f32,
-                        tf.model_cols[0][1] as f32,
-                        tf.model_cols[0][2] as f32,
-                    ],
-                    [
-                        tf.model_cols[1][0] as f32,
-                        tf.model_cols[1][1] as f32,
-                        tf.model_cols[1][2] as f32,
-                    ],
-                    [
-                        tf.model_cols[2][0] as f32,
-                        tf.model_cols[2][1] as f32,
-                        tf.model_cols[2][2] as f32,
-                    ],
-                ],
-                base_color,
-                emissive_rgb,
-                roughness: mat.roughness,
-                metalness: mat.metalness,
-                unlit: mat.unlit,
-                accent_mix,
-                albedo_texture: mat.albedo_texture.clone(),
-                cast_shadows: stored.object.cast_shadows,
-                ..Default::default()
+            let is_marker = matches!(
+                stored.object.geometry(),
+                Some(EarthGeometry::BeaconPin { .. })
+            );
+            out.push(PickableSceneItem {
+                entity_id: EntityId::from(id),
+                part_id: None,
+                layer_mask: DEFAULT_ENTITY_LAYER_MASK,
+                pickable: stored.object.pickable,
+                kind: PickableItemKind::Mesh {
+                    mesh_id: stored.mesh_id,
+                    anchor_ecef: tf.anchor_ecef,
+                    model_cols: tf.model_cols,
+                    local_aabb_min: tf.local_aabb_min,
+                    local_aabb_max: tf.local_aabb_max,
+                    world_bounding_radius_m: tf.world_bounding_radius_m,
+                    geodetic: Geodetic::new(
+                        tf.position.lat_deg,
+                        tf.position.lon_deg,
+                        tf.resolved_altitude_m,
+                    ),
+                    is_marker,
+                    is_overlay: false,
+                },
             });
         }
 
-        if instances.len() > 1 {
+        // 2. Hierarchical SceneEntities
+        for (&eid, ent) in &self.entities {
+            let Some(tf) = self.resolve_entity_world_transform(
+                eid,
+                camera_eye_ecef,
+                elevation_enabled,
+                morph,
+                dem_sampler,
+            ) else {
+                continue;
+            };
+            if !tf.effective_visible {
+                continue;
+            }
+            match &ent.kind {
+                EntityKind::Group => {}
+                EntityKind::Mesh { mesh, .. } => {
+                    let mid = EarthMeshId::from(*mesh);
+                    let Some(entry) = self.meshes.get(&mid) else {
+                        continue;
+                    };
+                    let (cols, br) = apply_entity_pixel_scale(
+                        tf.anchor_ecef,
+                        tf.model_cols,
+                        entry.local_radius_m,
+                        ent.min_pixel_size,
+                        camera_eye_ecef,
+                        viewport_h,
+                        fov_y_deg,
+                        map_2d,
+                        false,
+                    );
+                    out.push(PickableSceneItem {
+                        entity_id: eid,
+                        part_id: None,
+                        layer_mask: tf.effective_layer_mask,
+                        pickable: tf.effective_pickable,
+                        kind: PickableItemKind::Mesh {
+                            mesh_id: mid,
+                            anchor_ecef: tf.anchor_ecef,
+                            model_cols: cols,
+                            local_aabb_min: entry.local_aabb_min,
+                            local_aabb_max: entry.local_aabb_max,
+                            world_bounding_radius_m: br,
+                            geodetic: tf.geodetic,
+                            is_marker: false,
+                            is_overlay: false,
+                        },
+                    });
+                }
+                EntityKind::Assembly { parts } => {
+                    for part in parts {
+                        if !part.visible {
+                            continue;
+                        }
+                        let mid = EarthMeshId::from(part.mesh);
+                        let Some(entry) = self.meshes.get(&mid) else {
+                            continue;
+                        };
+                        let Some(part_tf) = resolve_assembly_part_world(&tf, parts, part.id) else {
+                            continue;
+                        };
+                        if !part_tf.effective_visible {
+                            continue;
+                        }
+                        let (cols, br) = apply_entity_pixel_scale(
+                            part_tf.anchor_ecef,
+                            part_tf.model_cols,
+                            entry.local_radius_m,
+                            ent.min_pixel_size,
+                            camera_eye_ecef,
+                            viewport_h,
+                            fov_y_deg,
+                            map_2d,
+                            false,
+                        );
+                        out.push(PickableSceneItem {
+                            entity_id: eid,
+                            part_id: Some(part.id),
+                            layer_mask: tf.effective_layer_mask,
+                            pickable: tf.effective_pickable && part_tf.effective_pickable,
+                            kind: PickableItemKind::Mesh {
+                                mesh_id: mid,
+                                anchor_ecef: part_tf.anchor_ecef,
+                                model_cols: cols,
+                                local_aabb_min: entry.local_aabb_min,
+                                local_aabb_max: entry.local_aabb_max,
+                                world_bounding_radius_m: br,
+                                geodetic: part_tf.geodetic,
+                                is_marker: false,
+                                is_overlay: false,
+                            },
+                        });
+                    }
+                }
+                EntityKind::Polyline(poly) => {
+                    let world_points = evaluate_polyline_world_points(
+                        poly,
+                        camera_eye_ecef,
+                        elevation_enabled,
+                        morph,
+                        dem_sampler,
+                    );
+                    if world_points.len() >= 2 {
+                        let min_dist = world_points
+                            .iter()
+                            .map(|(p, _, _)| p.sub(camera_eye_ecef).length())
+                            .fold(f64::INFINITY, f64::min)
+                            .max(0.05);
+                        let radius_m =
+                            resolve_polyline_radius_m(poly.width, min_dist, viewport_h, fov_y_deg);
+                        out.push(PickableSceneItem {
+                            entity_id: eid,
+                            part_id: None,
+                            layer_mask: tf.effective_layer_mask,
+                            pickable: tf.effective_pickable,
+                            kind: PickableItemKind::Polyline {
+                                world_points,
+                                radius_m,
+                            },
+                        });
+                    }
+                }
+                EntityKind::Marker(marker) => {
+                    let mid = self.lookup_marker_mesh_id(marker, is_canon_2d);
+                    let (aabb_min, aabb_max, local_r) = mid
+                        .and_then(|m| self.meshes.get(&m))
+                        .map(|e| (e.local_aabb_min, e.local_aabb_max, e.local_radius_m))
+                        .unwrap_or(([-1.0, -1.0, 0.0], [1.0, 1.0, 2.0], 2.0));
+                    let marker_scale = compute_marker_world_scale(
+                        marker,
+                        tf.anchor_ecef,
+                        local_r,
+                        camera_eye_ecef,
+                        viewport_h,
+                        fov_y_deg,
+                    );
+                    let cols = scale_mat3_cols(
+                        tf.model_cols,
+                        marker_scale,
+                        marker_scale,
+                        if is_canon_2d {
+                            (marker_scale * 0.02).max(1e-4)
+                        } else {
+                            marker_scale
+                        },
+                    );
+                    let mesh_id = mid.unwrap_or(EarthMeshId(0));
+                    out.push(PickableSceneItem {
+                        entity_id: eid,
+                        part_id: None,
+                        layer_mask: tf.effective_layer_mask,
+                        pickable: tf.effective_pickable,
+                        kind: PickableItemKind::Mesh {
+                            mesh_id,
+                            anchor_ecef: tf.anchor_ecef,
+                            model_cols: cols,
+                            local_aabb_min: aabb_min,
+                            local_aabb_max: aabb_max,
+                            world_bounding_radius_m: (local_r * marker_scale).max(0.1),
+                            geodetic: tf.geodetic,
+                            is_marker: true,
+                            is_overlay: false,
+                        },
+                    });
+                }
+                EntityKind::Overlay(ov) => match ov {
+                    GeoOverlayPrimitive::TransformGizmo {
+                        mode,
+                        size_px,
+                        min_size_m,
+                        ..
+                    } => {
+                        let dist_m = DVec3::new(
+                            tf.anchor_ecef[0],
+                            tf.anchor_ecef[1],
+                            tf.anchor_ecef[2],
+                        )
+                        .sub(camera_eye_ecef)
+                        .length()
+                        .max(0.05);
+                        let mpp = (2.0 * dist_m * (fov_y_deg.to_radians() * 0.5).tan())
+                            / viewport_h.max(1.0);
+                        let scale = if *size_px > 0.0 {
+                            ((*size_px as f64) * mpp).max(*min_size_m)
+                        } else {
+                            min_size_m.max(0.1)
+                        };
+                        let cols = scale_mat3_cols(tf.model_cols, scale, scale, scale);
+                        for (axis_idx, part_id) in
+                            [(0u8, PartId::GIZMO_X), (1, PartId::GIZMO_Y), (2, PartId::GIZMO_Z)]
+                        {
+                            let key = match mode {
+                                GizmoMode::Translate => {
+                                    PrimitiveCacheKey::GizmoTranslateAxis(axis_idx)
+                                }
+                                GizmoMode::Rotate => PrimitiveCacheKey::GizmoRotateAxis(axis_idx),
+                                GizmoMode::Scale => PrimitiveCacheKey::GizmoScaleAxis(axis_idx),
+                            };
+                            if let Some(&mid) = self.primitive_cache.get(&key) {
+                                if let Some(entry) = self.meshes.get(&mid) {
+                                    out.push(PickableSceneItem {
+                                        entity_id: eid,
+                                        part_id: Some(part_id),
+                                        layer_mask: tf.effective_layer_mask,
+                                        pickable: tf.effective_pickable,
+                                        kind: PickableItemKind::Mesh {
+                                            mesh_id: mid,
+                                            anchor_ecef: tf.anchor_ecef,
+                                            model_cols: cols,
+                                            local_aabb_min: entry.local_aabb_min,
+                                            local_aabb_max: entry.local_aabb_max,
+                                            world_bounding_radius_m: entry.local_radius_m * scale,
+                                            geodetic: tf.geodetic,
+                                            is_marker: false,
+                                            is_overlay: true,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    GeoOverlayPrimitive::SelectionRing {
+                        inner_radius_m,
+                        outer_radius_m,
+                        segments,
+                        ..
+                    } => {
+                        let key = PrimitiveCacheKey::SelectionRing {
+                            ri: inner_radius_m.to_bits(),
+                            ro: outer_radius_m.to_bits(),
+                            seg: (*segments).max(12),
+                        };
+                        if let Some(&mid) = self.primitive_cache.get(&key) {
+                            if let Some(entry) = self.meshes.get(&mid) {
+                                out.push(PickableSceneItem {
+                                    entity_id: eid,
+                                    part_id: None,
+                                    layer_mask: tf.effective_layer_mask,
+                                    pickable: tf.effective_pickable,
+                                    kind: PickableItemKind::Mesh {
+                                        mesh_id: mid,
+                                        anchor_ecef: tf.anchor_ecef,
+                                        model_cols: tf.model_cols,
+                                        local_aabb_min: entry.local_aabb_min,
+                                        local_aabb_max: entry.local_aabb_max,
+                                        world_bounding_radius_m: entry.local_radius_m
+                                            * max_col_scale(tf.model_cols),
+                                        geodetic: tf.geodetic,
+                                        is_marker: false,
+                                        is_overlay: true,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    GeoOverlayPrimitive::BoundingBoxHighlight { .. } => {
+                        if let Some(&(mid, _)) = self.entity_dynamic_meshes.get(&eid) {
+                            if let Some(entry) = self.meshes.get(&mid) {
+                                out.push(PickableSceneItem {
+                                    entity_id: eid,
+                                    part_id: None,
+                                    layer_mask: tf.effective_layer_mask,
+                                    pickable: tf.effective_pickable,
+                                    kind: PickableItemKind::Mesh {
+                                        mesh_id: mid,
+                                        anchor_ecef: tf.anchor_ecef,
+                                        model_cols: tf.model_cols,
+                                        local_aabb_min: entry.local_aabb_min,
+                                        local_aabb_max: entry.local_aabb_max,
+                                        world_bounding_radius_m: entry.local_radius_m
+                                            * max_col_scale(tf.model_cols),
+                                        geodetic: tf.geodetic,
+                                        is_marker: false,
+                                        is_overlay: true,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        out
+    }
+
+    fn lookup_marker_mesh_id(&self, marker: &GeoMarker, is_canon_2d: bool) -> Option<EarthMeshId> {
+        match marker.style {
+            MarkerStyle::Pin { height_m, radius_m } => {
+                let key = if is_canon_2d {
+                    PrimitiveCacheKey::FlatDisc {
+                        r: radius_m.max(0.05).to_bits(),
+                        seg: 24,
+                    }
+                } else {
+                    PrimitiveCacheKey::BeaconPin {
+                        h: height_m.max(0.1).to_bits(),
+                        r: radius_m.max(0.05).to_bits(),
+                    }
+                };
+                self.primitive_cache.get(&key).copied()
+            }
+            MarkerStyle::Disc { radius_m } => self
+                .primitive_cache
+                .get(&PrimitiveCacheKey::FlatDisc {
+                    r: radius_m.max(0.05).to_bits(),
+                    seg: 24,
+                })
+                .copied(),
+            MarkerStyle::Diamond { size_m } => self
+                .primitive_cache
+                .get(&PrimitiveCacheKey::Diamond {
+                    s: size_m.max(0.05).to_bits(),
+                })
+                .copied(),
+            MarkerStyle::CustomMesh(h) => Some(EarthMeshId::from(h)),
+        }
+    }
+
+    fn ensure_marker_mesh_id(&mut self, marker: &GeoMarker, is_canon_2d: bool) -> EarthMeshId {
+        match marker.style {
+            MarkerStyle::Pin { height_m, radius_m } => {
+                if is_canon_2d {
+                    let r = radius_m.max(0.05);
+                    self.ensure_cached_primitive(
+                        PrimitiveCacheKey::FlatDisc {
+                            r: r.to_bits(),
+                            seg: 24,
+                        },
+                        |id| build_flat_disc_mesh(id, 1, r as f32, 24),
+                    )
+                } else {
+                    let h = height_m.max(0.1);
+                    let r = radius_m.max(0.05);
+                    self.ensure_cached_primitive(
+                        PrimitiveCacheKey::BeaconPin {
+                            h: h.to_bits(),
+                            r: r.to_bits(),
+                        },
+                        |id| build_beacon_pin_mesh(id, 1, h as f32, r as f32),
+                    )
+                }
+            }
+            MarkerStyle::Disc { radius_m } => {
+                let r = radius_m.max(0.05);
+                self.ensure_cached_primitive(
+                    PrimitiveCacheKey::FlatDisc {
+                        r: r.to_bits(),
+                        seg: 24,
+                    },
+                    |id| build_flat_disc_mesh(id, 1, r as f32, 24),
+                )
+            }
+            MarkerStyle::Diamond { size_m } => {
+                let s = size_m.max(0.05);
+                self.ensure_cached_primitive(
+                    PrimitiveCacheKey::Diamond { s: s.to_bits() },
+                    |id| build_diamond_mesh(id, 1, s as f32),
+                )
+            }
+            MarkerStyle::CustomMesh(h) => EarthMeshId::from(h),
+        }
+    }
+
+    fn upsert_cached_instance(&mut self, key: InstanceSlotKey, inst: RetainedGeoInstance) {
+        if let Some(&slot) = self.instance_slot_map.get(&key) {
+            self.cached_instances[slot] = inst;
+        } else {
+            let slot = self.cached_instances.len();
+            self.cached_instances.push(inst);
+            self.cached_slot_keys.push(key);
+            self.instance_slot_map.insert(key, slot);
+        }
+    }
+
+    fn remove_cached_instance(&mut self, key: InstanceSlotKey) {
+        if let Some(slot) = self.instance_slot_map.remove(&key) {
+            let last = self.cached_instances.len() - 1;
+            self.cached_instances.swap_remove(slot);
+            self.cached_slot_keys.swap_remove(slot);
+            if slot < last {
+                let moved_key = self.cached_slot_keys[slot];
+                self.instance_slot_map.insert(moved_key, slot);
+            }
+        }
+    }
+
+    fn remove_all_slots_for_entity(&mut self, eid: EntityId) {
+        let keys: Vec<InstanceSlotKey> = self
+            .cached_slot_keys
+            .iter()
+            .copied()
+            .filter(|k| matches!(k, InstanceSlotKey::Entity(id, _) if *id == eid))
+            .collect();
+        for k in keys {
+            self.remove_cached_instance(k);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_legacy_instance(
+        &self,
+        id: EarthObjectId,
+        camera_eye_ecef: DVec3,
+        viewport_h: f64,
+        fov_y_deg: f64,
+        elevation_enabled: bool,
+        morph: SurfaceMorphParams,
+        dem_sampler: &dyn Fn(f64, f64) -> f64,
+    ) -> Option<RetainedGeoInstance> {
+        let stored = self.objects.get(&id)?;
+        if !stored.object.visible {
+            return None;
+        }
+        let mesh = self.meshes.get(&stored.mesh_id)?;
+        let tf = compute_object_transform(
+            id,
+            stored,
+            mesh,
+            camera_eye_ecef,
+            viewport_h,
+            fov_y_deg,
+            elevation_enabled,
+            morph,
+            dem_sampler,
+        );
+        let mat = &stored.object.material;
+        let base_color = [mat.color.r(), mat.color.g(), mat.color.b(), mat.color.a()];
+        let emissive_scale = mat.emissive.a();
+        let emissive_rgb = [
+            mat.emissive.r() * emissive_scale,
+            mat.emissive.g() * emissive_scale,
+            mat.emissive.b() * emissive_scale,
+        ];
+        let accent_mix = stored
+            .object
+            .geometry()
+            .map(|g| g.default_accent_mix())
+            .unwrap_or(mesh.accent_mix);
+
+        Some(RetainedGeoInstance {
+            mesh_id: stored.mesh_id.0,
+            anchor_ecef: tf.anchor_ecef,
+            model_cols: mat3_f64_to_f32(tf.model_cols),
+            base_color,
+            emissive_rgb,
+            roughness: mat.roughness,
+            metalness: mat.metalness,
+            unlit: mat.unlit,
+            accent_mix,
+            albedo_texture: mat.albedo_texture.clone(),
+            cast_shadows: stored.object.cast_shadows,
+            ..Default::default()
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_entity_instances(
+        &mut self,
+        eid: EntityId,
+        camera_eye_ecef: DVec3,
+        viewport_h: f64,
+        fov_y_deg: f64,
+        elevation_enabled: bool,
+        morph: SurfaceMorphParams,
+        dem_sampler: &dyn Fn(f64, f64) -> f64,
+    ) -> Vec<(InstanceSlotKey, RetainedGeoInstance)> {
+        let Some(ent) = self.entities.get(&eid).cloned() else {
+            return Vec::new();
+        };
+        let Some(tf) = self.resolve_entity_world_transform(
+            eid,
+            camera_eye_ecef,
+            elevation_enabled,
+            morph,
+            dem_sampler,
+        ) else {
+            return Vec::new();
+        };
+        if !tf.effective_visible {
+            return Vec::new();
+        }
+
+        let map_2d = morph.map_2d_morph.clamp(0.0, 1.0);
+        let is_canon_2d = crate::geodesy::is_canonical_2d_morph(map_2d)
+            && morph.flat_blend >= crate::geodesy::CANONICAL_2D_MORPH_THRESHOLD;
+
+        let mut out = Vec::new();
+        match ent.kind {
+            EntityKind::Group => {}
+            EntityKind::Mesh { mesh, material } => {
+                let mid = EarthMeshId::from(mesh);
+                if let Some(entry) = self.meshes.get(&mid) {
+                    let (cols, _) = apply_entity_pixel_scale(
+                        tf.anchor_ecef,
+                        tf.model_cols,
+                        entry.local_radius_m,
+                        ent.min_pixel_size,
+                        camera_eye_ecef,
+                        viewport_h,
+                        fov_y_deg,
+                        map_2d,
+                        false,
+                    );
+                    let mat = self.materials.get(material).cloned().unwrap_or_default();
+                    out.push((
+                        InstanceSlotKey::Entity(eid, None),
+                        pbr_to_retained_instance(
+                            mid.0,
+                            tf.anchor_ecef,
+                            cols,
+                            &mat,
+                            entry.accent_mix,
+                            ent.cast_shadows,
+                            ent.receive_shadows,
+                        ),
+                    ));
+                }
+            }
+            EntityKind::Assembly { ref parts } => {
+                for part in parts {
+                    if !part.visible {
+                        continue;
+                    }
+                    let mid = EarthMeshId::from(part.mesh);
+                    let Some(entry) = self.meshes.get(&mid) else {
+                        continue;
+                    };
+                    let Some(part_tf) = resolve_assembly_part_world(&tf, parts, part.id) else {
+                        continue;
+                    };
+                    if !part_tf.effective_visible {
+                        continue;
+                    }
+                    let (cols, _) = apply_entity_pixel_scale(
+                        part_tf.anchor_ecef,
+                        part_tf.model_cols,
+                        entry.local_radius_m,
+                        ent.min_pixel_size,
+                        camera_eye_ecef,
+                        viewport_h,
+                        fov_y_deg,
+                        map_2d,
+                        false,
+                    );
+                    let mat = self
+                        .materials
+                        .get(part.material)
+                        .cloned()
+                        .unwrap_or_default();
+                    out.push((
+                        InstanceSlotKey::Entity(eid, Some(part.id)),
+                        pbr_to_retained_instance(
+                            mid.0,
+                            part_tf.anchor_ecef,
+                            cols,
+                            &mat,
+                            entry.accent_mix,
+                            ent.cast_shadows && part.cast_shadows,
+                            ent.receive_shadows && part.receive_shadows,
+                        ),
+                    ));
+                }
+            }
+            EntityKind::Polyline(ref poly) => {
+                let world_pts = evaluate_polyline_world_points(
+                    poly,
+                    camera_eye_ecef,
+                    elevation_enabled,
+                    morph,
+                    dem_sampler,
+                );
+                if world_pts.len() >= 2 {
+                    let min_dist = world_pts
+                        .iter()
+                        .map(|(p, _, _)| p.sub(camera_eye_ecef).length())
+                        .fold(f64::INFINITY, f64::min)
+                        .max(0.05);
+                    let radius_m =
+                        resolve_polyline_radius_m(poly.width, min_dist, viewport_h, fov_y_deg);
+                    let anchor = world_pts[0].0;
+                    let sig = hash_entity_polyline(&world_pts, radius_m, is_canon_2d);
+                    let mesh_id = match self.entity_dynamic_meshes.get(&eid).copied() {
+                        Some((mid, old_sig)) if old_sig == sig && self.meshes.contains_key(&mid) => {
+                            mid
+                        }
+                        Some((mid, _)) => {
+                            let prev_rev = self
+                                .meshes
+                                .get(&mid)
+                                .map(|m| m.asset.revision)
+                                .unwrap_or(1);
+                            let entry = build_entity_polyline_mesh(
+                                mid.0,
+                                prev_rev.wrapping_add(1),
+                                &world_pts,
+                                radius_m,
+                                is_canon_2d,
+                            );
+                            self.meshes.insert(mid, entry);
+                            self.entity_dynamic_meshes.insert(eid, (mid, sig));
+                            self.meshes_revision = self.meshes_revision.wrapping_add(1);
+                            self.cached_asset_list = None;
+                            mid
+                        }
+                        None => {
+                            let mid = alloc_global_mesh_id();
+                            let entry =
+                                build_entity_polyline_mesh(mid.0, 1, &world_pts, radius_m, is_canon_2d);
+                            self.meshes.insert(mid, entry);
+                            self.entity_dynamic_meshes.insert(eid, (mid, sig));
+                            self.meshes_revision = self.meshes_revision.wrapping_add(1);
+                            self.cached_asset_list = None;
+                            mid
+                        }
+                    };
+                    let mat = self
+                        .materials
+                        .get(poly.material)
+                        .cloned()
+                        .unwrap_or_default();
+                    out.push((
+                        InstanceSlotKey::Entity(eid, None),
+                        pbr_to_retained_instance(
+                            mesh_id.0,
+                            [anchor.x, anchor.y, anchor.z],
+                            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                            &mat,
+                            0.0,
+                            false,
+                            ent.receive_shadows,
+                        ),
+                    ));
+                }
+            }
+            EntityKind::Marker(ref marker) => {
+                let mid = self.ensure_marker_mesh_id(marker, is_canon_2d);
+                if let Some(entry) = self.meshes.get(&mid) {
+                    let marker_scale = compute_marker_world_scale(
+                        marker,
+                        tf.anchor_ecef,
+                        entry.local_radius_m,
+                        camera_eye_ecef,
+                        viewport_h,
+                        fov_y_deg,
+                    );
+                    let cols = scale_mat3_cols(
+                        tf.model_cols,
+                        marker_scale,
+                        marker_scale,
+                        if is_canon_2d {
+                            (marker_scale * 0.02).max(1e-4)
+                        } else {
+                            marker_scale
+                        },
+                    );
+                    let mat = self
+                        .materials
+                        .get(marker.material)
+                        .cloned()
+                        .unwrap_or_default();
+                    out.push((
+                        InstanceSlotKey::Entity(eid, None),
+                        pbr_to_retained_instance(
+                            mid.0,
+                            tf.anchor_ecef,
+                            cols,
+                            &mat,
+                            entry.accent_mix,
+                            !is_canon_2d && ent.cast_shadows,
+                            ent.receive_shadows,
+                        ),
+                    ));
+                }
+            }
+            EntityKind::Overlay(ref ov) => match ov {
+                GeoOverlayPrimitive::SelectionRing {
+                    inner_radius_m,
+                    outer_radius_m,
+                    segments,
+                    screen_thickness_px,
+                    material,
+                } => {
+                    let dist_m = DVec3::new(
+                        tf.anchor_ecef[0],
+                        tf.anchor_ecef[1],
+                        tf.anchor_ecef[2],
+                    )
+                    .sub(camera_eye_ecef)
+                    .length()
+                    .max(0.05);
+                    let mpp = (2.0 * dist_m * (fov_y_deg.to_radians() * 0.5).tan())
+                        / viewport_h.max(1.0);
+                    let min_thick = if *screen_thickness_px > 0.0 {
+                        (*screen_thickness_px as f64) * mpp
+                    } else {
+                        0.0
+                    };
+                    let ri = inner_radius_m.max(0.01);
+                    let ro = outer_radius_m.max(ri + 0.02).max(ri + min_thick);
+                    let seg = (*segments).max(12);
+                    let key = PrimitiveCacheKey::SelectionRing {
+                        ri: ri.to_bits(),
+                        ro: ro.to_bits(),
+                        seg,
+                    };
+                    let mid = self.ensure_cached_primitive(key, |id| {
+                        build_selection_ring_mesh(id, 1, ri as f32, ro as f32, seg)
+                    });
+                    let mat = self.materials.get(*material).cloned().unwrap_or_default();
+                    out.push((
+                        InstanceSlotKey::Entity(eid, None),
+                        pbr_to_retained_instance(
+                            mid.0,
+                            tf.anchor_ecef,
+                            tf.model_cols,
+                            &mat,
+                            0.0,
+                            false,
+                            false,
+                        ),
+                    ));
+                }
+                GeoOverlayPrimitive::BoundingBoxHighlight {
+                    half_extents_m,
+                    line_thickness_px,
+                    min_line_m,
+                    material,
+                } => {
+                    let dist_m = DVec3::new(
+                        tf.anchor_ecef[0],
+                        tf.anchor_ecef[1],
+                        tf.anchor_ecef[2],
+                    )
+                    .sub(camera_eye_ecef)
+                    .length()
+                    .max(0.05);
+                    let mpp = (2.0 * dist_m * (fov_y_deg.to_radians() * 0.5).tan())
+                        / viewport_h.max(1.0);
+                    let thick = if *line_thickness_px > 0.0 {
+                        ((*line_thickness_px as f64) * mpp).max(*min_line_m)
+                    } else {
+                        min_line_m.max(0.01)
+                    };
+                    let thick_q = (thick * 100.0).round() as u64;
+                    let sig = half_extents_m[0].to_bits()
+                        ^ half_extents_m[1].to_bits().rotate_left(17)
+                        ^ half_extents_m[2].to_bits().rotate_left(33)
+                        ^ thick_q.rotate_left(49);
+                    let mesh_id = match self.entity_dynamic_meshes.get(&eid).copied() {
+                        Some((mid, old_sig)) if old_sig == sig && self.meshes.contains_key(&mid) => {
+                            mid
+                        }
+                        Some((mid, _)) => {
+                            let prev_rev = self
+                                .meshes
+                                .get(&mid)
+                                .map(|m| m.asset.revision)
+                                .unwrap_or(1);
+                            let entry = build_bounding_box_beams_mesh(
+                                mid.0,
+                                prev_rev.wrapping_add(1),
+                                *half_extents_m,
+                                thick as f32,
+                            );
+                            self.meshes.insert(mid, entry);
+                            self.entity_dynamic_meshes.insert(eid, (mid, sig));
+                            self.meshes_revision = self.meshes_revision.wrapping_add(1);
+                            self.cached_asset_list = None;
+                            mid
+                        }
+                        None => {
+                            let mid = alloc_global_mesh_id();
+                            let entry = build_bounding_box_beams_mesh(
+                                mid.0,
+                                1,
+                                *half_extents_m,
+                                thick as f32,
+                            );
+                            self.meshes.insert(mid, entry);
+                            self.entity_dynamic_meshes.insert(eid, (mid, sig));
+                            self.meshes_revision = self.meshes_revision.wrapping_add(1);
+                            self.cached_asset_list = None;
+                            mid
+                        }
+                    };
+                    let mat = self.materials.get(*material).cloned().unwrap_or_default();
+                    out.push((
+                        InstanceSlotKey::Entity(eid, None),
+                        pbr_to_retained_instance(
+                            mesh_id.0,
+                            tf.anchor_ecef,
+                            tf.model_cols,
+                            &mat,
+                            0.0,
+                            false,
+                            false,
+                        ),
+                    ));
+                }
+                GeoOverlayPrimitive::TransformGizmo {
+                    mode,
+                    size_px,
+                    min_size_m,
+                    active_axis,
+                    x_material,
+                    y_material,
+                    z_material,
+                } => {
+                    let dist_m = DVec3::new(
+                        tf.anchor_ecef[0],
+                        tf.anchor_ecef[1],
+                        tf.anchor_ecef[2],
+                    )
+                    .sub(camera_eye_ecef)
+                    .length()
+                    .max(0.05);
+                    let mpp = (2.0 * dist_m * (fov_y_deg.to_radians() * 0.5).tan())
+                        / viewport_h.max(1.0);
+                    let scale = if *size_px > 0.0 {
+                        ((*size_px as f64) * mpp).max(*min_size_m)
+                    } else {
+                        min_size_m.max(0.1)
+                    };
+                    let cols = scale_mat3_cols(tf.model_cols, scale, scale, scale);
+                    let axes = [
+                        (0u8, GizmoAxis::X, PartId::GIZMO_X, *x_material),
+                        (1u8, GizmoAxis::Y, PartId::GIZMO_Y, *y_material),
+                        (2u8, GizmoAxis::Z, PartId::GIZMO_Z, *z_material),
+                    ];
+                    for (axis_idx, axis, part_id, mat_h) in axes {
+                        let key = match mode {
+                            GizmoMode::Translate => PrimitiveCacheKey::GizmoTranslateAxis(axis_idx),
+                            GizmoMode::Rotate => PrimitiveCacheKey::GizmoRotateAxis(axis_idx),
+                            GizmoMode::Scale => PrimitiveCacheKey::GizmoScaleAxis(axis_idx),
+                        };
+                        let mid = self.ensure_cached_primitive(key, |id| match mode {
+                            GizmoMode::Translate => build_gizmo_translate_axis(id, 1, axis_idx),
+                            GizmoMode::Rotate => build_gizmo_rotate_axis(id, 1, axis_idx),
+                            GizmoMode::Scale => build_gizmo_scale_axis(id, 1, axis_idx),
+                        });
+                        let mut mat = self.materials.get(mat_h).cloned().unwrap_or_default();
+                        if *active_axis == Some(axis) {
+                            mat = mat.with_emissive(Color::rgb(255, 255, 180));
+                            mat.unlit = true;
+                        }
+                        out.push((
+                            InstanceSlotKey::Entity(eid, Some(part_id)),
+                            pbr_to_retained_instance(
+                                mid.0,
+                                tf.anchor_ecef,
+                                cols,
+                                &mat,
+                                0.0,
+                                false,
+                                false,
+                            ),
+                        ));
+                    }
+                }
+            },
+        }
+        out
+    }
+
+    /// Compiles all visible legacy objects and hierarchical [`SceneEntity`]s into GPU-ready
+    /// shared [`RetainedMeshAsset`]s and hardware [`RetainedGeoInstance`]s using batched
+    /// incremental dirty-tracked updates when only a subset of entities changed.
+    pub fn compile_retained(
+        &mut self,
+        camera_eye_ecef: DVec3,
+        viewport_h: f64,
+        fov_y_deg: f64,
+        elevation_enabled: bool,
+        morph: SurfaceMorphParams,
+        dem_sampler: &dyn Fn(f64, f64) -> f64,
+    ) -> (
+        Arc<Vec<Arc<RetainedMeshAsset>>>,
+        Arc<Vec<RetainedGeoInstance>>,
+    ) {
+        if self.objects.is_empty() && self.entities.is_empty() {
+            self.cached_instances.clear();
+            self.cached_slot_keys.clear();
+            self.instance_slot_map.clear();
+            self.cached_sorted_instances = None;
+            return (Arc::default(), Arc::default());
+        }
+
+        // Rebuild dynamic legacy polylines only when their resolved waypoint positions change.
+        let mut polylines_dirty = false;
+        let poly_updates: Vec<(EarthObjectId, EarthMeshId, Vec<GeoPosition>, f64, u64)> = self
+            .objects
+            .iter_mut()
+            .filter_map(|(&oid, stored)| {
+                if !stored.object.visible {
+                    return None;
+                }
+                let (pts, radius_m, last_sig) = stored.dynamic_polyline.as_mut()?;
+                let sig =
+                    polyline_state_hash(pts, *radius_m, elevation_enabled, morph, dem_sampler);
+                if *last_sig == sig {
+                    return None;
+                }
+                *last_sig = sig;
+                Some((oid, stored.mesh_id, pts.clone(), *radius_m, sig))
+            })
+            .collect();
+
+        for (oid, mesh_id, pts, radius_m, _sig) in poly_updates {
+            let prev_rev = self
+                .meshes
+                .get(&mesh_id)
+                .map(|m| m.asset.revision)
+                .unwrap_or(1);
+            let entry = build_polyline_world_mesh(
+                mesh_id.0,
+                prev_rev.wrapping_add(1),
+                &pts,
+                radius_m,
+                elevation_enabled,
+                morph,
+                dem_sampler,
+            );
+            self.meshes.insert(mesh_id, entry);
+            self.dirty_legacy.insert(oid);
+            polylines_dirty = true;
+        }
+        if polylines_dirty {
+            self.meshes_revision = self.meshes_revision.wrapping_add(1);
+            self.cached_asset_list = None;
+        }
+
+        let morph_sig = compute_morph_compile_sig(morph);
+        let global_changed = self.full_rebuild_needed
+            || morph_sig != self.last_compile_morph_sig
+            || elevation_enabled != self.last_compile_elev_on;
+
+        let camera_changed = camera_eye_ecef.sub(self.last_compile_eye).length() > 1e-3
+            || (viewport_h - self.last_compile_vp_h).abs() > 0.5
+            || (fov_y_deg - self.last_compile_fov_y).abs() > 1e-3;
+
+        if !global_changed && camera_changed {
+            // Only mark camera-dependent (screen-sized / dynamic-polyline) items dirty!
+            let cam_legacy: Vec<EarthObjectId> = self
+                .objects
+                .iter()
+                .filter_map(|(&id, s)| {
+                    if s.object.visible && s.object.min_pixel_size > 0.0 {
+                        Some(id)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for id in cam_legacy {
+                self.dirty_legacy.insert(id);
+            }
+            let cam_entities: Vec<EntityId> = self
+                .entities
+                .iter()
+                .filter_map(|(&id, e)| {
+                    if e.visible && entity_is_screen_sized(e) {
+                        Some(id)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for id in cam_entities {
+                self.dirty_entities.insert(id);
+            }
+        }
+
+        if !global_changed
+            && self.dirty_legacy.is_empty()
+            && self.dirty_entities.is_empty()
+            && self.removed_slots.is_empty()
+            && self.meshes_revision == self.last_compile_meshes_rev
+        {
+            if let Some(sorted) = self.cached_sorted_instances.clone() {
+                let assets = self.cached_assets_arc();
+                self.incremental_stats.cache_hits += 1;
+                self.incremental_stats.last_patched_instances = 0;
+                return (assets, sorted);
+            }
+        }
+
+        if global_changed {
+            self.cached_instances.clear();
+            self.cached_slot_keys.clear();
+            self.instance_slot_map.clear();
+            self.dirty_legacy.clear();
+            self.dirty_entities.clear();
+            self.removed_slots.clear();
+
+            let legacy_ids: Vec<EarthObjectId> = self.objects.keys().copied().collect();
+            for oid in legacy_ids {
+                if let Some(inst) = self.build_legacy_instance(
+                    oid,
+                    camera_eye_ecef,
+                    viewport_h,
+                    fov_y_deg,
+                    elevation_enabled,
+                    morph,
+                    dem_sampler,
+                ) {
+                    self.upsert_cached_instance(InstanceSlotKey::Legacy(oid), inst);
+                }
+            }
+            let entity_ids: Vec<EntityId> = self.entities.keys().copied().collect();
+            for eid in entity_ids {
+                let built = self.build_entity_instances(
+                    eid,
+                    camera_eye_ecef,
+                    viewport_h,
+                    fov_y_deg,
+                    elevation_enabled,
+                    morph,
+                    dem_sampler,
+                );
+                for (key, inst) in built {
+                    self.upsert_cached_instance(key, inst);
+                }
+            }
+
+            self.full_rebuild_needed = false;
+            self.incremental_stats.full_rebuilds += 1;
+            self.incremental_stats.last_patched_instances = self.cached_instances.len();
+        } else {
+            let mut patched = 0usize;
+            let removed = std::mem::take(&mut self.removed_slots);
+            for key in removed {
+                self.remove_cached_instance(key);
+                patched += 1;
+            }
+            let dirty_leg: Vec<EarthObjectId> = self.dirty_legacy.drain().collect();
+            for oid in dirty_leg {
+                if let Some(inst) = self.build_legacy_instance(
+                    oid,
+                    camera_eye_ecef,
+                    viewport_h,
+                    fov_y_deg,
+                    elevation_enabled,
+                    morph,
+                    dem_sampler,
+                ) {
+                    self.upsert_cached_instance(InstanceSlotKey::Legacy(oid), inst);
+                } else {
+                    self.remove_cached_instance(InstanceSlotKey::Legacy(oid));
+                }
+                patched += 1;
+            }
+            let dirty_ent: Vec<EntityId> = self.dirty_entities.drain().collect();
+            for eid in dirty_ent {
+                let built = self.build_entity_instances(
+                    eid,
+                    camera_eye_ecef,
+                    viewport_h,
+                    fov_y_deg,
+                    elevation_enabled,
+                    morph,
+                    dem_sampler,
+                );
+                if built.is_empty() {
+                    self.remove_all_slots_for_entity(eid);
+                    patched += 1;
+                } else {
+                    // Remove stale sub-part slots if any part became hidden, while updating surviving slots in place.
+                    let active_keys: HashSet<InstanceSlotKey> =
+                        built.iter().map(|(k, _)| *k).collect();
+                    let stale: Vec<InstanceSlotKey> = self
+                        .cached_slot_keys
+                        .iter()
+                        .copied()
+                        .filter(|k| {
+                            matches!(k, InstanceSlotKey::Entity(id, _) if *id == eid)
+                                && !active_keys.contains(k)
+                        })
+                        .collect();
+                    for sk in stale {
+                        self.remove_cached_instance(sk);
+                    }
+                    for (key, inst) in built {
+                        self.upsert_cached_instance(key, inst);
+                        patched += 1;
+                    }
+                }
+            }
+            self.incremental_stats.incremental_patches += 1;
+            self.incremental_stats.last_patched_instances = patched;
+        }
+
+        self.last_compile_morph_sig = morph_sig;
+        self.last_compile_elev_on = elevation_enabled;
+        self.last_compile_meshes_rev = self.meshes_revision;
+        self.last_compile_eye = camera_eye_ecef;
+        self.last_compile_vp_h = viewport_h;
+        self.last_compile_fov_y = fov_y_deg;
+
+        let assets = self.cached_assets_arc();
+        let mut instances = self.cached_instances.clone();
+        let any_transparent = instances.iter().any(|i| i.base_color[3] < 0.999);
+        if instances.len() > 1 && any_transparent {
             let eye = [camera_eye_ecef.x, camera_eye_ecef.y, camera_eye_ecef.z];
             instances.sort_by(|a, b| {
                 let a_trans = a.base_color[3] < 0.999;
@@ -1648,8 +3976,22 @@ impl EarthWorld {
                 }
             });
         }
+        let sorted_arc = Arc::new(instances);
+        self.cached_sorted_instances = Some(Arc::clone(&sorted_arc));
+        (assets, sorted_arc)
+    }
 
-        (assets, Arc::new(instances))
+    fn cached_assets_arc(&mut self) -> Arc<Vec<Arc<RetainedMeshAsset>>> {
+        match &self.cached_asset_list {
+            Some((rev, arc)) if *rev == self.meshes_revision => Arc::clone(arc),
+            _ => {
+                let list: Vec<Arc<RetainedMeshAsset>> =
+                    self.meshes.values().map(|m| Arc::clone(&m.asset)).collect();
+                let arc = Arc::new(list);
+                self.cached_asset_list = Some((self.meshes_revision, Arc::clone(&arc)));
+                arc
+            }
+        }
     }
 
     /// Emits software-rasterizable RTC triangles for [`crate::EarthScene::render_to_framebuffer`].
@@ -1904,7 +4246,27 @@ fn finalize_mesh_entry(
     indices: Vec<u32>,
     accent_mix: f32,
 ) -> CompiledMeshEntry {
-    finalize_mesh_entry_with_extras(id, revision, vertices, indices, None, None, accent_mix)
+    finalize_mesh_entry_full(id, revision, vertices, indices, None, None, accent_mix, None)
+}
+
+fn finalize_mesh_entry_with_shape(
+    id: u64,
+    revision: u64,
+    vertices: Vec<RteTileVertex>,
+    indices: Vec<u32>,
+    accent_mix: f32,
+    shape: AnalyticalShape,
+) -> CompiledMeshEntry {
+    finalize_mesh_entry_full(
+        id,
+        revision,
+        vertices,
+        indices,
+        None,
+        None,
+        accent_mix,
+        Some(shape),
+    )
 }
 
 fn finalize_mesh_entry_with_extras(
@@ -1915,6 +4277,29 @@ fn finalize_mesh_entry_with_extras(
     vertex_colors: Option<Arc<Vec<[f32; 4]>>>,
     albedo_texture: Option<Arc<RetainedTileTexture>>,
     accent_mix: f32,
+) -> CompiledMeshEntry {
+    finalize_mesh_entry_full(
+        id,
+        revision,
+        vertices,
+        indices,
+        vertex_colors,
+        albedo_texture,
+        accent_mix,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_mesh_entry_full(
+    id: u64,
+    revision: u64,
+    vertices: Vec<RteTileVertex>,
+    indices: Vec<u32>,
+    vertex_colors: Option<Arc<Vec<[f32; 4]>>>,
+    albedo_texture: Option<Arc<RetainedTileTexture>>,
+    accent_mix: f32,
+    analytical: Option<AnalyticalShape>,
 ) -> CompiledMeshEntry {
     let vlen = vertices.len() as u32;
     let valid_indices: Vec<u32> = if indices
@@ -1950,6 +4335,7 @@ fn finalize_mesh_entry_with_extras(
         min_b = [0.0; 3];
         max_b = [0.0; 3];
     }
+    let bvh = MeshBvh::build(&vertices, &valid_indices, analytical);
     CompiledMeshEntry {
         asset: Arc::new(RetainedMeshAsset {
             id,
@@ -1963,6 +4349,7 @@ fn finalize_mesh_entry_with_extras(
         local_aabb_max: max_b,
         local_radius_m: max_r2.sqrt().max(0.05),
         accent_mix,
+        bvh,
     }
 }
 
@@ -2083,7 +4470,17 @@ fn build_mesh_entry(id: u64, revision: u64, geometry: &EarthGeometry) -> Compile
                 [[-hx, -hy, z0], [hx, -hy, z0], [hx, -hy, z1], [-hx, -hy, z1]],
                 [0.0, -1.0, 0.0],
             );
-            finalize_mesh_entry(id, revision, verts, inds, 0.0)
+            finalize_mesh_entry_with_shape(
+                id,
+                revision,
+                verts,
+                inds,
+                0.0,
+                AnalyticalShape::Box {
+                    min: [-hx as f64, -hy as f64, z0 as f64],
+                    max: [hx as f64, hy as f64, z1 as f64],
+                },
+            )
         }
         EarthGeometry::Sphere {
             radius_m,
@@ -2129,7 +4526,125 @@ fn build_mesh_entry(id: u64, revision: u64, geometry: &EarthGeometry) -> Compile
                     inds.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
                 }
             }
-            finalize_mesh_entry(id, revision, verts, inds, 0.0)
+            finalize_mesh_entry_with_shape(
+                id,
+                revision,
+                verts,
+                inds,
+                0.0,
+                AnalyticalShape::Ellipsoid {
+                    center: [0.0, 0.0, z_off as f64],
+                    radii: [r as f64, r as f64, r as f64],
+                },
+            )
+        }
+        EarthGeometry::Ellipsoid {
+            radius_x_m,
+            radius_y_m,
+            radius_z_m,
+            segments,
+            rings,
+            anchor,
+        } => {
+            let rx = radius_x_m.max(0.01) as f32;
+            let ry = radius_y_m.max(0.01) as f32;
+            let rz = radius_z_m.max(0.01) as f32;
+            let seg = (*segments).max(8);
+            let rng = (*rings).max(6);
+            let z_off = match anchor {
+                ObjectAnchor::Center => 0.0,
+                ObjectAnchor::Base => rz,
+                ObjectAnchor::Waterline(w) => rz - w,
+            };
+            let mut verts = Vec::with_capacity(((seg + 1) * (rng + 1)) as usize);
+            let mut inds = Vec::with_capacity((seg * rng * 6) as usize);
+            for iy in 0..=rng {
+                let v = iy as f32 / rng as f32;
+                let phi = v * std::f32::consts::PI;
+                let (sp, cp) = phi.sin_cos();
+                for ix in 0..=seg {
+                    let u = ix as f32 / seg as f32;
+                    let theta = u * std::f32::consts::TAU;
+                    let (st, ct) = theta.sin_cos();
+                    let dx = sp * ct;
+                    let dy = sp * st;
+                    let dz = cp;
+                    let n_raw = [dx / rx, dy / ry, dz / rz];
+                    let n_len =
+                        (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2])
+                            .sqrt()
+                            .max(1e-6);
+                    verts.push(RteTileVertex::new(
+                        [dx * rx, dy * ry, dz * rz + z_off],
+                        [n_raw[0] / n_len, n_raw[1] / n_len, n_raw[2] / n_len],
+                        [u, v],
+                    ));
+                }
+            }
+            let stride = seg + 1;
+            for iy in 0..rng {
+                for ix in 0..seg {
+                    let i00 = iy * stride + ix;
+                    let i10 = i00 + 1;
+                    let i01 = (iy + 1) * stride + ix;
+                    let i11 = i01 + 1;
+                    inds.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
+                }
+            }
+            finalize_mesh_entry_with_shape(
+                id,
+                revision,
+                verts,
+                inds,
+                0.0,
+                AnalyticalShape::Ellipsoid {
+                    center: [0.0, 0.0, z_off as f64],
+                    radii: [rx as f64, ry as f64, rz as f64],
+                },
+            )
+        }
+        EarthGeometry::Plane {
+            width_m,
+            depth_m,
+            subdivisions_x,
+            subdivisions_y,
+        } => {
+            let w = width_m.max(0.01) as f32;
+            let d = depth_m.max(0.01) as f32;
+            let sx = (*subdivisions_x).max(1);
+            let sy = (*subdivisions_y).max(1);
+            let mut verts = Vec::with_capacity(((sx + 1) * (sy + 1)) as usize);
+            let mut inds = Vec::with_capacity((sx * sy * 6) as usize);
+            for iy in 0..=sy {
+                let v = iy as f32 / sy as f32;
+                let y = (v - 0.5) * d;
+                for ix in 0..=sx {
+                    let u = ix as f32 / sx as f32;
+                    let x = (u - 0.5) * w;
+                    verts.push(RteTileVertex::new([x, y, 0.0], [0.0, 0.0, 1.0], [u, v]));
+                }
+            }
+            let stride = sx + 1;
+            for iy in 0..sy {
+                for ix in 0..sx {
+                    let i00 = iy * stride + ix;
+                    let i10 = i00 + 1;
+                    let i01 = (iy + 1) * stride + ix;
+                    let i11 = i01 + 1;
+                    inds.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+                }
+            }
+            finalize_mesh_entry_with_shape(
+                id,
+                revision,
+                verts,
+                inds,
+                0.0,
+                AnalyticalShape::Plane {
+                    half_w: (w as f64) * 0.5,
+                    half_d: (d as f64) * 0.5,
+                },
+            )
         }
         EarthGeometry::Cylinder {
             radius_top_m,
@@ -2214,7 +4729,18 @@ fn build_mesh_entry(id: u64, revision: u64, geometry: &EarthGeometry) -> Compile
                     inds.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
                 }
             }
-            finalize_mesh_entry(id, revision, verts, inds, 0.0)
+            finalize_mesh_entry_with_shape(
+                id,
+                revision,
+                verts,
+                inds,
+                0.0,
+                AnalyticalShape::Capsule {
+                    radius: r as f64,
+                    z_a: (-half_l + z_shift) as f64,
+                    z_b: (half_l + z_shift) as f64,
+                },
+            )
         }
         EarthGeometry::BeaconPin { height_m, radius_m } => build_beacon_pin_mesh(
             id,
@@ -2260,6 +4786,39 @@ fn build_mesh_entry(id: u64, revision: u64, geometry: &EarthGeometry) -> Compile
                     }
                 }
             };
+            build_glb_mesh_entry(id, revision, parsed, *unit_scale_m, *anchor)
+        }
+        EarthGeometry::Stl {
+            bytes,
+            unit_scale_m,
+            anchor,
+        } => {
+            let parsed = crate::mesh_io::parse_stl_mesh(bytes).unwrap_or_else(|_| {
+                crate::gltf::WeatherMesh {
+                    positions: vec![[0.0, 0.0, 0.5], [-0.5, -0.5, -0.5], [0.5, -0.5, -0.5]],
+                    normals: vec![[0.0, 0.0, 1.0]; 3],
+                    uvs: vec![[0.5, 1.0], [0.0, 0.0], [1.0, 0.0]],
+                    indices: vec![0, 1, 2],
+                    ..Default::default()
+                }
+            });
+            build_glb_mesh_entry(id, revision, parsed, *unit_scale_m, *anchor)
+        }
+        EarthGeometry::Obj {
+            source,
+            y_up,
+            unit_scale_m,
+            anchor,
+        } => {
+            let parsed = crate::mesh_io::parse_obj_mesh(source, *y_up).unwrap_or_else(|_| {
+                crate::gltf::WeatherMesh {
+                    positions: vec![[0.0, 0.0, 0.5], [-0.5, -0.5, -0.5], [0.5, -0.5, -0.5]],
+                    normals: vec![[0.0, 0.0, 1.0]; 3],
+                    uvs: vec![[0.5, 1.0], [0.0, 0.0], [1.0, 0.0]],
+                    indices: vec![0, 1, 2],
+                    ..Default::default()
+                }
+            });
             build_glb_mesh_entry(id, revision, parsed, *unit_scale_m, *anchor)
         }
     }
@@ -2348,7 +4907,19 @@ fn build_frustum_mesh(
         }
     }
 
-    finalize_mesh_entry(id, revision, verts, inds, 0.0)
+    finalize_mesh_entry_with_shape(
+        id,
+        revision,
+        verts,
+        inds,
+        0.0,
+        AnalyticalShape::Cylinder {
+            radius_top: r_top as f64,
+            radius_bottom: r_bot as f64,
+            z_min: z0 as f64,
+            z_max: z1 as f64,
+        },
+    )
 }
 
 /// Builds a precision 3D surveyor beacon pin whose tip touches `(0, 0, 0)` and rises to `height`.
@@ -2658,6 +5229,703 @@ fn build_polyline_world_mesh(
         }
     }
 
+    finalize_mesh_entry(id, revision, verts, inds, 0.0)
+}
+
+fn entity_is_screen_sized(e: &SceneEntity) -> bool {
+    if e.min_pixel_size > 0.0 {
+        return true;
+    }
+    match &e.kind {
+        EntityKind::Polyline(p) => !matches!(p.width, PolylineWidth::WorldMeters(_)),
+        EntityKind::Marker(m) => m.size_px > 0.0,
+        EntityKind::Overlay(GeoOverlayPrimitive::SelectionRing {
+            screen_thickness_px,
+            ..
+        }) => *screen_thickness_px > 0.0,
+        EntityKind::Overlay(GeoOverlayPrimitive::BoundingBoxHighlight {
+            line_thickness_px,
+            ..
+        }) => *line_thickness_px > 0.0,
+        EntityKind::Overlay(GeoOverlayPrimitive::TransformGizmo { size_px, .. }) => *size_px > 0.0,
+        _ => false,
+    }
+}
+
+#[inline]
+fn mat3_f64_to_f32(cols: [[f64; 3]; 3]) -> [[f32; 3]; 3] {
+    [
+        [cols[0][0] as f32, cols[0][1] as f32, cols[0][2] as f32],
+        [cols[1][0] as f32, cols[1][1] as f32, cols[1][2] as f32],
+        [cols[2][0] as f32, cols[2][1] as f32, cols[2][2] as f32],
+    ]
+}
+
+#[inline]
+fn scale_mat3_cols(cols: [[f64; 3]; 3], sx: f64, sy: f64, sz: f64) -> [[f64; 3]; 3] {
+    [
+        [cols[0][0] * sx, cols[0][1] * sx, cols[0][2] * sx],
+        [cols[1][0] * sy, cols[1][1] * sy, cols[1][2] * sy],
+        [cols[2][0] * sz, cols[2][1] * sz, cols[2][2] * sz],
+    ]
+}
+
+#[inline]
+fn max_col_scale(cols: [[f64; 3]; 3]) -> f64 {
+    let l0 = (cols[0][0] * cols[0][0] + cols[0][1] * cols[0][1] + cols[0][2] * cols[0][2]).sqrt();
+    let l1 = (cols[1][0] * cols[1][0] + cols[1][1] * cols[1][1] + cols[1][2] * cols[1][2]).sqrt();
+    let l2 = (cols[2][0] * cols[2][0] + cols[2][1] * cols[2][1] + cols[2][2] * cols[2][2]).sqrt();
+    l0.max(l1).max(l2).max(1e-6)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_entity_pixel_scale(
+    anchor_ecef: [f64; 3],
+    model_cols: [[f64; 3]; 3],
+    local_radius_m: f64,
+    min_pixel_size: f32,
+    camera_eye_ecef: DVec3,
+    viewport_h: f64,
+    fov_y_deg: f64,
+    map_2d: f64,
+    flatten_2d_strict: bool,
+) -> ([[f64; 3]; 3], f64) {
+    let max_s = max_col_scale(model_cols);
+    let phys_r = (local_radius_m * max_s).max(0.05);
+    let mut boost = 1.0_f64;
+    if min_pixel_size > 0.0 && viewport_h > 1.0 {
+        let dist_m = DVec3::new(anchor_ecef[0], anchor_ecef[1], anchor_ecef[2])
+            .sub(camera_eye_ecef)
+            .length()
+            .max(0.05);
+        let mpp = (2.0 * dist_m * (fov_y_deg.to_radians() * 0.5).tan()) / viewport_h.max(1.0);
+        let min_diam = (min_pixel_size as f64) * mpp;
+        let phys_diam = (phys_r * 2.0).max(1e-4);
+        if min_diam > phys_diam {
+            boost = min_diam / phys_diam;
+        }
+    }
+    let sz_factor = if flatten_2d_strict {
+        1.0 - 0.98 * map_2d
+    } else {
+        1.0 - 0.72 * map_2d
+    };
+    let cols = scale_mat3_cols(model_cols, boost, boost, boost * sz_factor);
+    (cols, phys_r * boost)
+}
+
+fn compute_marker_world_scale(
+    marker: &GeoMarker,
+    anchor_ecef: [f64; 3],
+    local_radius_m: f64,
+    camera_eye_ecef: DVec3,
+    viewport_h: f64,
+    fov_y_deg: f64,
+) -> f64 {
+    if marker.size_px <= 0.0 || viewport_h <= 1.0 {
+        return 1.0;
+    }
+    let dist_m = DVec3::new(anchor_ecef[0], anchor_ecef[1], anchor_ecef[2])
+        .sub(camera_eye_ecef)
+        .length()
+        .max(0.05);
+    let mpp = (2.0 * dist_m * (fov_y_deg.to_radians() * 0.5).tan()) / viewport_h.max(1.0);
+    let target_diam_m =
+        ((marker.size_px as f64) * mpp).clamp(marker.min_world_m, marker.max_world_m);
+    let base_diam_m = (local_radius_m * 2.0).max(1e-3);
+    (target_diam_m / base_diam_m).max(1e-4)
+}
+
+fn resolve_assembly_part_world(
+    root_tf: &ResolvedEntityWorldTransform,
+    parts: &[EntityPart],
+    target_part_id: PartId,
+) -> Option<ResolvedEntityWorldTransform> {
+    let mut chain = Vec::with_capacity(8);
+    let mut cur = Some(target_part_id);
+    let limit = parts.len().max(1);
+    while let Some(pid) = cur {
+        if chain.len() > limit {
+            return None;
+        }
+        let part = parts.iter().find(|p| p.id == pid)?;
+        chain.push(part);
+        cur = part.parent_part;
+    }
+    chain.reverse();
+
+    let mut anchor = DVec3::new(
+        root_tf.anchor_ecef[0],
+        root_tf.anchor_ecef[1],
+        root_tf.anchor_ecef[2],
+    );
+    let mut cols = root_tf.model_cols;
+    let mut eff_vis = root_tf.effective_visible;
+    let mut eff_pick = root_tf.effective_pickable;
+    let frame = LocalFrame::at(root_tf.geodetic.lat_deg, root_tf.geodetic.lon_deg);
+    let mut geo = root_tf.geodetic;
+
+    for part in chain {
+        eff_vis = eff_vis && part.visible;
+        eff_pick = eff_pick && part.pickable;
+        let off_world = mat3_transform_vec(cols, part.local_offset_m);
+        anchor = anchor.add(off_world);
+        geo = resolve_relative_geodetic(geo, cols, frame, part.local_offset_m);
+        let local_rs = local_rot_scale_mat3(part.local_rotation, part.local_scale);
+        cols = mat3_mul(cols, local_rs);
+    }
+
+    Some(ResolvedEntityWorldTransform {
+        entity_id: root_tf.entity_id,
+        part_id: Some(target_part_id),
+        geodetic: geo,
+        terrain_elevation_m: root_tf.terrain_elevation_m,
+        anchor_ecef: [anchor.x, anchor.y, anchor.z],
+        model_cols: cols,
+        effective_visible: eff_vis,
+        effective_pickable: eff_pick,
+        effective_layer_mask: root_tf.effective_layer_mask,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pbr_to_retained_instance(
+    mesh_id: u64,
+    anchor_ecef: [f64; 3],
+    model_cols: [[f64; 3]; 3],
+    mat: &PbrMaterial,
+    accent_mix: f32,
+    cast_shadows: bool,
+    receive_shadows: bool,
+) -> RetainedGeoInstance {
+    let base_color = [
+        mat.base_color.r(),
+        mat.base_color.g(),
+        mat.base_color.b(),
+        mat.base_color.a(),
+    ];
+    let emissive_rgb = mat.emissive_rgb_hdr();
+    RetainedGeoInstance {
+        mesh_id,
+        anchor_ecef,
+        model_cols: mat3_f64_to_f32(model_cols),
+        base_color,
+        emissive_rgb,
+        roughness: mat.roughness,
+        metalness: mat.metallic,
+        unlit: mat.unlit,
+        accent_mix,
+        alpha_mode: mat.alpha_mode,
+        alpha_cutoff: mat.alpha_cutoff,
+        ao_strength: mat.ao_strength,
+        normal_scale: mat.normal_scale,
+        ior: mat.ior,
+        specular_factor: mat.specular_factor,
+        specular_color: mat.specular_color,
+        albedo_texture: mat.albedo_texture.clone(),
+        normal_texture: mat.normal_texture.clone(),
+        metallic_roughness_texture: mat.metallic_roughness_texture.clone(),
+        ao_texture: mat.ao_texture.clone(),
+        emissive_texture: mat.emissive_texture.clone(),
+        clearcoat: mat.clearcoat,
+        clearcoat_roughness: mat.clearcoat_roughness,
+        clearcoat_normal_scale: mat.clearcoat_normal_scale,
+        clearcoat_texture: mat.clearcoat_texture.clone(),
+        anisotropy: mat.anisotropy,
+        anisotropy_rotation_rad: mat.anisotropy_rotation_rad,
+        anisotropy_texture: mat.anisotropy_texture.clone(),
+        sheen_color: mat.sheen_color,
+        sheen_roughness: mat.sheen_roughness,
+        sheen_texture: mat.sheen_texture.clone(),
+        transmission: mat.transmission,
+        thickness: mat.thickness,
+        attenuation_color: mat.attenuation_color,
+        attenuation_distance: mat.attenuation_distance,
+        transmission_texture: mat.transmission_texture.clone(),
+        subsurface: mat.subsurface,
+        subsurface_color: mat.subsurface_color,
+        subsurface_radius: mat.subsurface_radius,
+        iridescence: mat.iridescence,
+        iridescence_ior: mat.iridescence_ior,
+        iridescence_thickness_nm: mat.iridescence_thickness_nm,
+        height_scale: mat.height_scale,
+        height_texture: mat.height_texture.clone(),
+        uv_offset: mat.uv_offset,
+        uv_scale: mat.uv_scale,
+        uv_rotation_rad: mat.uv_rotation_rad,
+        wireframe: mat.wireframe,
+        double_sided: mat.double_sided,
+        cast_shadows,
+        receive_shadows,
+    }
+}
+
+fn compute_morph_compile_sig(morph: SurfaceMorphParams) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    };
+    mix(morph.flat_blend.to_bits());
+    mix(morph.map_2d_morph.to_bits());
+    mix((morph.focus.lat_deg * 1e4).round() as i64 as u64);
+    mix((morph.focus.lon_deg * 1e4).round() as i64 as u64);
+    mix(morph.projection as u64);
+    h
+}
+
+fn hash_entity_polyline(
+    world_pts: &[(DVec3, Geodetic, LocalFrame)],
+    radius_m: f64,
+    is_canon_2d: bool,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(is_canon_2d);
+    let r_q = (radius_m * 100.0).round() as u64;
+    h = h.wrapping_mul(0x100_0000_01b3) ^ r_q;
+    h = h.wrapping_mul(0x100_0000_01b3) ^ (world_pts.len() as u64);
+    for (p, _, _) in world_pts {
+        h = h.wrapping_mul(0x100_0000_01b3) ^ ((p.x * 10.0).round() as i64 as u64);
+        h = h.wrapping_mul(0x100_0000_01b3) ^ ((p.y * 10.0).round() as i64 as u64);
+        h = h.wrapping_mul(0x100_0000_01b3) ^ ((p.z * 10.0).round() as i64 as u64);
+    }
+    h
+}
+
+/// Builds a world-aligned polyline mesh (flat ribbon strip in 2D, smooth 8-sided tube in 2.5D/3D)
+/// anchored at `world_pts[0].0`.
+fn build_entity_polyline_mesh(
+    id: u64,
+    revision: u64,
+    world_pts: &[(DVec3, Geodetic, LocalFrame)],
+    radius_m: f64,
+    is_canon_2d: bool,
+) -> CompiledMeshEntry {
+    if world_pts.len() < 2 {
+        return finalize_mesh_entry(id, revision, Vec::new(), Vec::new(), 0.0);
+    }
+    let anchor = world_pts[0].0;
+    let r = radius_m.max(0.005);
+
+    if is_canon_2d {
+        // Flat ground-flush ribbon strip on the 2D plane (zero parallax offset).
+        let mut verts = Vec::with_capacity(world_pts.len() * 2);
+        let mut inds = Vec::with_capacity((world_pts.len() - 1) * 6);
+        for (i, &(pt, _, frame)) in world_pts.iter().enumerate() {
+            let tangent = if i == 0 {
+                world_pts[1].0.sub(pt)
+            } else if i + 1 == world_pts.len() {
+                pt.sub(world_pts[i - 1].0)
+            } else {
+                world_pts[i + 1].0.sub(world_pts[i - 1].0)
+            };
+            let t_dir = if tangent.length() > 1e-6 {
+                tangent.normalize()
+            } else {
+                frame.north
+            };
+            let side_raw = t_dir.cross(frame.up);
+            let side = if side_raw.length() > 1e-6 {
+                side_raw.normalize()
+            } else {
+                frame.east
+            };
+            let rel = pt.sub(anchor);
+            let left = rel.sub(side.scale(r));
+            let right = rel.add(side.scale(r));
+            let v_uv = i as f32 / (world_pts.len() - 1) as f32;
+            let n = [frame.up.x as f32, frame.up.y as f32, frame.up.z as f32];
+            verts.push(RteTileVertex::new(
+                [left.x as f32, left.y as f32, left.z as f32],
+                n,
+                [0.0, v_uv],
+            ));
+            verts.push(RteTileVertex::new(
+                [right.x as f32, right.y as f32, right.z as f32],
+                n,
+                [1.0, v_uv],
+            ));
+        }
+        for i in 0..(world_pts.len() as u32 - 1) {
+            let i0 = i * 2;
+            inds.extend_from_slice(&[i0, i0 + 1, i0 + 3, i0, i0 + 3, i0 + 2]);
+        }
+        return finalize_mesh_entry(id, revision, verts, inds, 0.0);
+    }
+
+    let sides = 8usize;
+    let mut verts = Vec::with_capacity(world_pts.len() * sides);
+    let mut inds = Vec::with_capacity((world_pts.len() - 1) * sides * 6);
+    for (i, &(pt, _, frame)) in world_pts.iter().enumerate() {
+        let tangent = if i == 0 {
+            world_pts[1].0.sub(pt)
+        } else if i + 1 == world_pts.len() {
+            pt.sub(world_pts[i - 1].0)
+        } else {
+            world_pts[i + 1].0.sub(world_pts[i - 1].0)
+        };
+        let t_dir = if tangent.length() > 1e-6 {
+            tangent.normalize()
+        } else {
+            frame.north
+        };
+        let side_a_raw = t_dir.cross(frame.up);
+        let side_a = if side_a_raw.length() > 1e-6 {
+            side_a_raw.normalize()
+        } else {
+            frame.east
+        };
+        let side_b = side_a.cross(t_dir).normalize();
+        let rel = pt.sub(anchor);
+        let v_uv = i as f32 / (world_pts.len() - 1) as f32;
+        for s in 0..sides {
+            let u = s as f32 / sides as f32;
+            let (sn, cs) = (u * std::f32::consts::TAU).sin_cos();
+            let n = side_a.scale(cs as f64).add(side_b.scale(sn as f64));
+            let pos = rel.add(n.scale(r));
+            verts.push(RteTileVertex::new(
+                [pos.x as f32, pos.y as f32, pos.z as f32],
+                [n.x as f32, n.y as f32, n.z as f32],
+                [u, v_uv],
+            ));
+        }
+    }
+    let stride = sides as u32;
+    for i in 0..(world_pts.len() as u32 - 1) {
+        for s in 0..stride {
+            let sn = (s + 1) % stride;
+            let i00 = i * stride + s;
+            let i10 = i * stride + sn;
+            let i01 = (i + 1) * stride + s;
+            let i11 = (i + 1) * stride + sn;
+            inds.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+        }
+    }
+    finalize_mesh_entry(id, revision, verts, inds, 0.0)
+}
+
+fn build_flat_disc_mesh(id: u64, revision: u64, radius: f32, seg: u32) -> CompiledMeshEntry {
+    let seg = seg.max(8);
+    let r = radius.max(0.01);
+    let mut verts = Vec::with_capacity((seg + 2) as usize);
+    let mut inds = Vec::with_capacity((seg * 3) as usize);
+    verts.push(RteTileVertex::new(
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.5, 0.5],
+    ));
+    for i in 0..=seg {
+        let a = (i as f32 / seg as f32) * std::f32::consts::TAU;
+        let (sa, ca) = a.sin_cos();
+        verts.push(RteTileVertex::new(
+            [ca * r, sa * r, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.5 + 0.5 * ca, 0.5 + 0.5 * sa],
+        ));
+    }
+    for i in 0..seg {
+        inds.extend_from_slice(&[0, 1 + i, 2 + i]);
+    }
+    finalize_mesh_entry(id, revision, verts, inds, 0.0)
+}
+
+fn build_diamond_mesh(id: u64, revision: u64, size: f32) -> CompiledMeshEntry {
+    let r = (size * 0.5).max(0.01);
+    let h = size.max(0.02);
+    let mid = h * 0.5;
+    let ring = [[r, 0.0, mid], [0.0, r, mid], [-r, 0.0, mid], [0.0, -r, mid]];
+    let bot = [0.0, 0.0, 0.0];
+    let top = [0.0, 0.0, h];
+    let mut verts = Vec::with_capacity(24);
+    let mut inds = Vec::with_capacity(24);
+    let mut push_tri = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n_raw = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let nl = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2])
+            .sqrt()
+            .max(1e-6);
+        let n = [n_raw[0] / nl, n_raw[1] / nl, n_raw[2] / nl];
+        let base = verts.len() as u32;
+        verts.push(RteTileVertex::new(a, n, [0.0, 0.0]));
+        verts.push(RteTileVertex::new(b, n, [1.0, 0.0]));
+        verts.push(RteTileVertex::new(c, n, [0.5, 1.0]));
+        inds.extend_from_slice(&[base, base + 1, base + 2]);
+    };
+    for i in 0..4 {
+        let p0 = ring[i];
+        let p1 = ring[(i + 1) % 4];
+        push_tri(p0, p1, top);
+        push_tri(p1, p0, bot);
+    }
+    finalize_mesh_entry(id, revision, verts, inds, 0.0)
+}
+
+fn build_selection_ring_mesh(
+    id: u64,
+    revision: u64,
+    inner_r: f32,
+    outer_r: f32,
+    seg: u32,
+) -> CompiledMeshEntry {
+    let seg = seg.max(12);
+    let ri = inner_r.max(0.01);
+    let ro = outer_r.max(ri + 0.01);
+    let mut verts = Vec::with_capacity(((seg + 1) * 2) as usize);
+    let mut inds = Vec::with_capacity((seg * 6) as usize);
+    for i in 0..=seg {
+        let u = i as f32 / seg as f32;
+        let (sa, ca) = (u * std::f32::consts::TAU).sin_cos();
+        verts.push(RteTileVertex::new(
+            [ca * ri, sa * ri, 0.0],
+            [0.0, 0.0, 1.0],
+            [u, 0.0],
+        ));
+        verts.push(RteTileVertex::new(
+            [ca * ro, sa * ro, 0.0],
+            [0.0, 0.0, 1.0],
+            [u, 1.0],
+        ));
+    }
+    for i in 0..seg {
+        let b = i * 2;
+        inds.extend_from_slice(&[b, b + 1, b + 3, b, b + 3, b + 2]);
+    }
+    finalize_mesh_entry(id, revision, verts, inds, 0.0)
+}
+
+fn append_beam_box(
+    verts: &mut Vec<RteTileVertex>,
+    inds: &mut Vec<u32>,
+    a: [f32; 3],
+    b: [f32; 3],
+    half_thick: f32,
+) {
+    let dir = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if len < 1e-6 {
+        return;
+    }
+    let d = [dir[0] / len, dir[1] / len, dir[2] / len];
+    let up = if d[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let s1_raw = [
+        d[1] * up[2] - d[2] * up[1],
+        d[2] * up[0] - d[0] * up[2],
+        d[0] * up[1] - d[1] * up[0],
+    ];
+    let s1_l = (s1_raw[0] * s1_raw[0] + s1_raw[1] * s1_raw[1] + s1_raw[2] * s1_raw[2])
+        .sqrt()
+        .max(1e-6);
+    let s1 = [
+        s1_raw[0] / s1_l * half_thick,
+        s1_raw[1] / s1_l * half_thick,
+        s1_raw[2] / s1_l * half_thick,
+    ];
+    let s2 = [
+        (d[1] * s1[2] - d[2] * s1[1]),
+        (d[2] * s1[0] - d[0] * s1[2]),
+        (d[0] * s1[1] - d[1] * s1[0]),
+    ];
+    let offsets = [
+        [-s1[0] - s2[0], -s1[1] - s2[1], -s1[2] - s2[2]],
+        [s1[0] - s2[0], s1[1] - s2[1], s1[2] - s2[2]],
+        [s1[0] + s2[0], s1[1] + s2[1], s1[2] + s2[2]],
+        [-s1[0] + s2[0], -s1[1] + s2[1], -s1[2] + s2[2]],
+    ];
+    let base = verts.len() as u32;
+    for off in offsets {
+        let n_l = (off[0] * off[0] + off[1] * off[1] + off[2] * off[2])
+            .sqrt()
+            .max(1e-6);
+        let n = [off[0] / n_l, off[1] / n_l, off[2] / n_l];
+        verts.push(RteTileVertex::new(
+            [a[0] + off[0], a[1] + off[1], a[2] + off[2]],
+            n,
+            [0.0, 0.0],
+        ));
+    }
+    for off in offsets {
+        let n_l = (off[0] * off[0] + off[1] * off[1] + off[2] * off[2])
+            .sqrt()
+            .max(1e-6);
+        let n = [off[0] / n_l, off[1] / n_l, off[2] / n_l];
+        verts.push(RteTileVertex::new(
+            [b[0] + off[0], b[1] + off[1], b[2] + off[2]],
+            n,
+            [1.0, 1.0],
+        ));
+    }
+    for side in 0..4u32 {
+        let next = (side + 1) % 4;
+        inds.extend_from_slice(&[
+            base + side,
+            base + next,
+            base + 4 + next,
+            base + side,
+            base + 4 + next,
+            base + 4 + side,
+        ]);
+    }
+}
+
+fn build_bounding_box_beams_mesh(
+    id: u64,
+    revision: u64,
+    half_extents_m: [f64; 3],
+    thickness: f32,
+) -> CompiledMeshEntry {
+    let hx = half_extents_m[0].abs().max(0.01) as f32;
+    let hy = half_extents_m[1].abs().max(0.01) as f32;
+    let hz = half_extents_m[2].abs().max(0.01) as f32;
+    let ht = (thickness * 0.5).max(0.005);
+    let c = [
+        [-hx, -hy, -hz],
+        [hx, -hy, -hz],
+        [hx, hy, -hz],
+        [-hx, hy, -hz],
+        [-hx, -hy, hz],
+        [hx, -hy, hz],
+        [hx, hy, hz],
+        [-hx, hy, hz],
+    ];
+    let edges = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    let mut verts = Vec::with_capacity(96);
+    let mut inds = Vec::with_capacity(288);
+    for (i0, i1) in edges {
+        append_beam_box(&mut verts, &mut inds, c[i0], c[i1], ht);
+    }
+    finalize_mesh_entry(id, revision, verts, inds, 0.0)
+}
+
+fn map_axis_vec(axis: u8, v: [f32; 3]) -> [f32; 3] {
+    match axis {
+        0 => [v[2], v[0], v[1]], // +Z -> +X
+        1 => [v[1], v[2], v[0]], // +Z -> +Y
+        _ => v,                  // +Z -> +Z
+    }
+}
+
+fn build_gizmo_translate_axis(id: u64, revision: u64, axis: u8) -> CompiledMeshEntry {
+    let seg = 12u32;
+    let shaft_r = 0.035f32;
+    let shaft_h = 0.78f32;
+    let head_r = 0.10f32;
+    let head_h = 1.0f32;
+    let mut verts = Vec::new();
+    let mut inds = Vec::new();
+
+    // Shaft cylinder along +Z (0 .. shaft_h), then remapped onto `axis`.
+    let base_s = verts.len() as u32;
+    for i in 0..=seg {
+        let u = i as f32 / seg as f32;
+        let (st, ct) = (u * std::f32::consts::TAU).sin_cos();
+        let n = map_axis_vec(axis, [ct, st, 0.0]);
+        verts.push(RteTileVertex::new(
+            map_axis_vec(axis, [ct * shaft_r, st * shaft_r, 0.0]),
+            n,
+            [u, 0.0],
+        ));
+        verts.push(RteTileVertex::new(
+            map_axis_vec(axis, [ct * shaft_r, st * shaft_r, shaft_h]),
+            n,
+            [u, 1.0],
+        ));
+    }
+    for i in 0..seg {
+        let b0 = base_s + i * 2;
+        inds.extend_from_slice(&[b0, b0 + 2, b0 + 3, b0, b0 + 3, b0 + 1]);
+    }
+
+    // Arrowhead cone (shaft_h .. head_h)
+    let base_c = verts.len() as u32;
+    for i in 0..=seg {
+        let u = i as f32 / seg as f32;
+        let (st, ct) = (u * std::f32::consts::TAU).sin_cos();
+        let n = map_axis_vec(axis, [ct * 0.92, st * 0.92, 0.39]);
+        verts.push(RteTileVertex::new(
+            map_axis_vec(axis, [ct * head_r, st * head_r, shaft_h]),
+            n,
+            [u, 0.0],
+        ));
+        verts.push(RteTileVertex::new(
+            map_axis_vec(axis, [0.0, 0.0, head_h]),
+            n,
+            [u, 1.0],
+        ));
+    }
+    for i in 0..seg {
+        let b0 = base_c + i * 2;
+        inds.extend_from_slice(&[b0, b0 + 2, b0 + 3, b0, b0 + 3, b0 + 1]);
+    }
+    finalize_mesh_entry(id, revision, verts, inds, 0.0)
+}
+
+fn build_gizmo_rotate_axis(id: u64, revision: u64, axis: u8) -> CompiledMeshEntry {
+    let major_seg = 32u32;
+    let minor_seg = 8u32;
+    let major_r = 0.85f32;
+    let minor_r = 0.032f32;
+    let mut verts = Vec::with_capacity(((major_seg + 1) * (minor_seg + 1)) as usize);
+    let mut inds = Vec::with_capacity((major_seg * minor_seg * 6) as usize);
+    for i in 0..=major_seg {
+        let u = i as f32 / major_seg as f32;
+        let (su, cu) = (u * std::f32::consts::TAU).sin_cos();
+        for j in 0..=minor_seg {
+            let v = j as f32 / minor_seg as f32;
+            let (sv, cv) = (v * std::f32::consts::TAU).sin_cos();
+            let r = major_r + minor_r * cv;
+            let p_z = [r * cu, r * su, minor_r * sv];
+            let n_z = [cv * cu, cv * su, sv];
+            verts.push(RteTileVertex::new(
+                map_axis_vec(axis, p_z),
+                map_axis_vec(axis, n_z),
+                [u, v],
+            ));
+        }
+    }
+    let stride = minor_seg + 1;
+    for i in 0..major_seg {
+        for j in 0..minor_seg {
+            let i00 = i * stride + j;
+            let i10 = i00 + 1;
+            let i01 = (i + 1) * stride + j;
+            let i11 = i01 + 1;
+            inds.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
+        }
+    }
+    finalize_mesh_entry(id, revision, verts, inds, 0.0)
+}
+
+fn build_gizmo_scale_axis(id: u64, revision: u64, axis: u8) -> CompiledMeshEntry {
+    let mut verts = Vec::new();
+    let mut inds = Vec::new();
+    let a = [0.0, 0.0, 0.0];
+    let b = map_axis_vec(axis, [0.0, 0.0, 0.85]);
+    append_beam_box(&mut verts, &mut inds, a, b, 0.032);
+    // End cube handle
+    let c0 = map_axis_vec(axis, [0.0, 0.0, 0.82]);
+    let c1 = map_axis_vec(axis, [0.0, 0.0, 1.0]);
+    append_beam_box(&mut verts, &mut inds, c0, c1, 0.09);
     finalize_mesh_entry(id, revision, verts, inds, 0.0)
 }
 

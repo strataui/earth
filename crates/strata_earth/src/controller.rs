@@ -22,6 +22,8 @@ pub const LOCAL_TRANSITION_RANGE_M: f64 = 180_000.0;
 pub const FULL_25D_PITCH_TAPER_START_M: f64 = 40_000.0;
 /// Range at and above which the globe is in full 3D orbital mode (`0°` nadir pitch, no pitch dragging).
 pub const FULL_3D_PITCH_CUTOFF_M: f64 = 250_000.0;
+/// Idle delay (seconds) in full 3D mode after user interaction stops before gently zeroing roll/heading.
+pub const FULL_3D_ROLL_SETTLE_DELAY_S: f64 = 0.45;
 /// Default vertical field of view in degrees.
 pub const DEFAULT_FOV_Y_DEG: f64 = 52.0;
 
@@ -215,6 +217,7 @@ pub struct EarthOrbitController {
     active_transit: Option<OrbitalTransit>,
     is_2d_hint: bool,
     ground_needs_snap: bool,
+    idle_in_full_3d_s: f64,
     last_middle_click: Option<(Instant, f64, f64)>,
     middle_press_origin: Option<(f64, f64)>,
 }
@@ -247,6 +250,7 @@ impl Default for EarthOrbitController {
             active_transit: None,
             is_2d_hint: false,
             ground_needs_snap: true,
+            idle_in_full_3d_s: 0.0,
             last_middle_click: None,
             middle_press_origin: None,
         };
@@ -327,6 +331,11 @@ impl EarthOrbitController {
         }
         self.active_transit = None;
         self.stop_momentum();
+        self.idle_in_full_3d_s = 0.0;
+        if self.range_m >= FULL_3D_PITCH_CUTOFF_M {
+            self.tilt_deg = 0.0;
+            self.orbit_vel_deg_s.1 = 0.0;
+        }
         self.zoom_cursor_px = None;
         self.target_range_m =
             (self.target_range_m * delta_ln.exp()).clamp(MIN_RANGE_M, MAX_RANGE_M);
@@ -348,6 +357,11 @@ impl EarthOrbitController {
         }
         self.active_transit = None;
         self.stop_momentum();
+        self.idle_in_full_3d_s = 0.0;
+        if self.range_m >= FULL_3D_PITCH_CUTOFF_M {
+            self.tilt_deg = 0.0;
+            self.orbit_vel_deg_s.1 = 0.0;
+        }
         self.target_range_m =
             (self.target_range_m * delta_ln.exp()).clamp(MIN_RANGE_M, MAX_RANGE_M);
         self.zoom_cursor_px = Some((x, y));
@@ -356,6 +370,7 @@ impl EarthOrbitController {
     /// Shifts camera focus by `(d_lat_deg, d_lon_deg)` degrees.
     pub fn pan_by_deg(&mut self, d_lat_deg: f64, d_lon_deg: f64) {
         self.active_transit = None;
+        self.idle_in_full_3d_s = 0.0;
         let lat_lim = if self.is_2d_hint { 85.05112878 } else { 89.95 };
         self.lat_deg = (self.lat_deg + d_lat_deg).clamp(-lat_lim, lat_lim);
         self.lon_deg = ((self.lon_deg + d_lon_deg) + 180.0).rem_euclid(360.0) - 180.0;
@@ -365,6 +380,7 @@ impl EarthOrbitController {
     /// Rotates camera heading and pitch (`tilt_deg`) in degrees around the focus point.
     pub fn orbit_by_deg(&mut self, d_heading_deg: f64, d_tilt_deg: f64) {
         self.active_transit = None;
+        self.idle_in_full_3d_s = 0.0;
         if self.is_2d_hint {
             self.heading_deg = 0.0;
             self.tilt_deg = 0.0;
@@ -421,6 +437,7 @@ impl EarthOrbitController {
         self.carry_orbit_vel = (0.0, 0.0);
         self.active_transit = None;
         self.zoom_cursor_px = None;
+        self.idle_in_full_3d_s = 0.0;
         self.sync_dirs_from_geo();
     }
 
@@ -489,6 +506,7 @@ impl EarthOrbitController {
         self.carry_orbit_vel = (0.0, 0.0);
         self.zoom_cursor_px = None;
         self.ground_needs_snap = true;
+        self.idle_in_full_3d_s = 0.0;
 
         self.active_transit = Some(OrbitalTransit {
             start_lat_deg: start_lat,
@@ -550,9 +568,7 @@ impl EarthOrbitController {
         let eff_tilt = if is_2d {
             0.0
         } else {
-            // Smoothly relax extreme tilt as range climbs above transition band to keep whole globe centered.
-            let max_t = 84.0 * (1.0 - smoothstep(180_000.0, 1_500_000.0, self.range_m) * 0.4);
-            self.tilt_deg.clamp(0.0, max_t)
+            self.tilt_deg.clamp(0.0, Self::max_tilt_for_range(self.range_m))
         };
         let tilt_rad = eff_tilt.to_radians();
         let eff_heading = self.effective_heading_deg(is_2d);
@@ -714,6 +730,7 @@ impl EarthOrbitController {
         self.drag_action = None;
         self.last_pointer = None;
         self.middle_press_origin = None;
+        self.idle_in_full_3d_s = 0.0;
         self.sync_dirs_from_geo();
         changed
     }
@@ -808,6 +825,7 @@ impl EarthOrbitController {
     fn handle_mouse_down_at(&mut self, button: u32, x: f64, y: f64, now: Instant) -> bool {
         self.last_pointer = Some((x, y));
         self.active_transit = None;
+        self.idle_in_full_3d_s = 0.0;
         self.carry_pan_vel = self.pan_vel_gc_deg_s;
         self.carry_orbit_vel = self.orbit_vel_deg_s;
         self.drag_samples.clear();
@@ -859,6 +877,7 @@ impl EarthOrbitController {
         self.carry_orbit_vel = (0.0, 0.0);
         self.last_pointer = None;
         self.middle_press_origin = None;
+        self.idle_in_full_3d_s = 0.0;
         prev_action.is_some()
     }
 
@@ -879,6 +898,7 @@ impl EarthOrbitController {
     }
 
     fn handle_mouse_move_at(&mut self, x: f64, y: f64, now: Instant) -> bool {
+        self.idle_in_full_3d_s = 0.0;
         let Some(action) = self.drag_action else {
             self.last_pointer = Some((x, y));
             return false;
@@ -1037,6 +1057,11 @@ impl EarthOrbitController {
         }
         self.active_transit = None;
         self.stop_momentum();
+        self.idle_in_full_3d_s = 0.0;
+        if self.range_m >= FULL_3D_PITCH_CUTOFF_M {
+            self.tilt_deg = 0.0;
+            self.orbit_vel_deg_s.1 = 0.0;
+        }
         let steps = (delta_y / 110.0).clamp(-3.5, 3.5);
         let zoom_rate = if self.is_2d_hint { 0.36 } else { 0.18 };
         let factor = (steps * zoom_rate).exp();
@@ -1341,27 +1366,31 @@ impl EarthOrbitController {
                 changed = true;
                 motion_active = true;
             }
-            if self.range_m >= FULL_3D_PITCH_CUTOFF_M
-                && !matches!(self.drag_action, Some(DragAction::OrbitTilt))
-            {
-                let dh = shortest_angle_delta_deg(self.heading_deg, 0.0);
-                if dh.abs() > 0.05 {
-                    self.orbit_vel_deg_s.0 = 0.0;
-                    let heading_alpha = 1.0 - (-9.0 * dt).exp();
-                    self.heading_deg = normalize_deg(self.heading_deg + dh * heading_alpha);
-                    if shortest_angle_delta_deg(self.heading_deg, 0.0).abs() < 0.05 {
+            let interacting = self.drag_action.is_some() || motion_active;
+            if self.range_m >= FULL_3D_PITCH_CUTOFF_M && !interacting {
+                self.idle_in_full_3d_s += dt;
+                if self.idle_in_full_3d_s >= FULL_3D_ROLL_SETTLE_DELAY_S {
+                    let dh = shortest_angle_delta_deg(self.heading_deg, 0.0);
+                    if dh.abs() > 0.05 {
+                        self.orbit_vel_deg_s.0 = 0.0;
+                        let heading_alpha = 1.0 - (-3.5 * dt).exp();
+                        self.heading_deg = normalize_deg(self.heading_deg + dh * heading_alpha);
+                        if shortest_angle_delta_deg(self.heading_deg, 0.0).abs() < 0.05 {
+                            self.heading_deg = 0.0;
+                        }
+                        self.sync_dirs_from_geo();
+                        changed = true;
+                        motion_active = true;
+                    } else if self.heading_deg.abs() > 1e-9 {
                         self.heading_deg = 0.0;
+                        self.orbit_vel_deg_s.0 = 0.0;
+                        self.sync_dirs_from_geo();
+                        changed = true;
+                        motion_active = true;
                     }
-                    self.sync_dirs_from_geo();
-                    changed = true;
-                    motion_active = true;
-                } else if self.heading_deg.abs() > 1e-9 {
-                    self.heading_deg = 0.0;
-                    self.orbit_vel_deg_s.0 = 0.0;
-                    self.sync_dirs_from_geo();
-                    changed = true;
-                    motion_active = true;
                 }
+            } else {
+                self.idle_in_full_3d_s = 0.0;
             }
             if !matches!(self.drag_action, Some(DragAction::OrbitTilt)) {
                 let (mut cam, up_opt) = self.raw_camera_and_up(false, self.focus_ground_m);
@@ -1392,6 +1421,9 @@ impl EarthOrbitController {
         new_range: f64,
         is_2d: bool,
     ) {
+        if old_range <= MIN_RANGE_M + 1e-3 || new_range >= old_range {
+            return;
+        }
         if is_2d {
             let ratio = new_range / old_range.max(1e-3);
             let dx = cx - self.viewport_w * 0.5;
@@ -1408,9 +1440,10 @@ impl EarthOrbitController {
             return;
         }
 
-        // In close tilted 2.5D view, anchor against the local terrain tangent plane rather than
-        // grazing horizon ellipsoid rays so zooming never causes multi-km horizon jumps.
-        if old_range < LOCAL_TRANSITION_RANGE_M && self.tilt_deg > 10.0 {
+        // Below LOCAL_TRANSITION_RANGE_M (for all tilts, including 0° nadir), anchor against
+        // the live local terrain tangent plane rather than sea-level WGS84 ellipsoid rays so
+        // zooming with heightmap enabled never causes multi-km jumps.
+        if old_range < LOCAL_TRANSITION_RANGE_M {
             let gw = self.ground_focus_weight(false);
             let plane_h = self.focus_ground_m * gw;
             let frame = LocalFrame::at(self.lat_deg, self.lon_deg);
@@ -1469,6 +1502,10 @@ impl EarthOrbitController {
         let Some(hit_before) = raycast_ellipsoid(o_before, d_before) else {
             return;
         };
+        let max_hit_dist = old_range * 4.0 + wgs84::A * 1.25;
+        if hit_before.dot(o_before) <= 0.0 || hit_before.sub(o_before).length() >= max_hit_dist {
+            return;
+        }
 
         self.range_m = new_range;
         let (cam_after, up_after_opt) = self.raw_camera_and_up(false, self.focus_ground_m);
@@ -1485,13 +1522,18 @@ impl EarthOrbitController {
             self.range_m = old_range;
             return;
         };
+        if hit_after.dot(o_after) <= 0.0 || hit_after.sub(o_after).length() >= max_hit_dist {
+            self.range_m = old_range;
+            return;
+        }
 
         let n_before = hit_before.normalize();
         let n_after = hit_after.normalize();
         let cross = n_after.cross(n_before);
         let sin_a = cross.length();
         let cos_a = n_after.dot(n_before).clamp(-1.0, 1.0);
-        let angle = sin_a.atan2(cos_a).clamp(-0.25, 0.25);
+        let max_angle = (((old_range - new_range).abs() * 1.5) / wgs84::A).clamp(1e-7, 0.25);
+        let angle = sin_a.atan2(cos_a).clamp(-max_angle, max_angle);
         if sin_a > 1e-8 && angle.abs() > 1e-7 {
             let axis = cross.scale(1.0 / sin_a);
             let cur_eye = DVec3::new(self.eye_dir[0], self.eye_dir[1], self.eye_dir[2]);
@@ -2251,5 +2293,155 @@ mod tests {
         ctrl.step_damping(1.0 / 60.0, false, ridge_sampler);
         assert!((ctrl.tilt_deg - 74.0).abs() < 1e-6);
         ctrl.handle_mouse_up_at(2, t0 + Duration::from_millis(200));
+    }
+
+    #[test]
+    fn zoom_from_full_3d_into_25d_never_adds_automatic_pitch() {
+        let mut ctrl = EarthOrbitController::new();
+        ctrl.set_viewport_size(1280.0, 800.0);
+        ctrl.jump_to(46.0, 7.6, 13_500_000.0, 0.0, 0.0);
+        // Simulate any stale residual tilt before zooming in from full 3D
+        ctrl.tilt_deg = 25.0;
+        ctrl.orbit_vel_deg_s.1 = 15.0;
+
+        for _ in 0..80 {
+            ctrl.handle_scroll(-110.0, 640.0, 400.0);
+            for _ in 0..4 {
+                ctrl.step_damping(1.0 / 60.0, false, |_, _| 0.0);
+                assert_eq!(
+                    ctrl.tilt_deg, 0.0,
+                    "zooming from full 3D must never introduce automatic pitch (range={})",
+                    ctrl.range_m
+                );
+            }
+        }
+        assert!(ctrl.range_m < 1_000.0);
+        assert_eq!(ctrl.tilt_deg, 0.0);
+    }
+
+    #[test]
+    fn full_3d_transition_preserves_heading_while_active_then_gently_zeros_when_idle() {
+        let mut ctrl = EarthOrbitController::new();
+        ctrl.set_viewport_size(1280.0, 800.0);
+        ctrl.jump_to(46.0, 7.6, 80_000.0, 125.0, 35.0);
+
+        // Zoom out past FULL_3D_PITCH_CUTOFF_M (250 km): heading must stay untouched during active zoom
+        ctrl.handle_scroll(110.0 * 3.5, 640.0, 400.0);
+        for _ in 0..10 {
+            ctrl.handle_scroll(110.0 * 3.5, 640.0, 400.0);
+            ctrl.step_damping(1.0 / 60.0, false, |_, _| 0.0);
+        }
+        assert!(ctrl.range_m >= FULL_3D_PITCH_CUTOFF_M);
+        assert!(
+            (ctrl.heading_deg - 125.0).abs() < 1e-6,
+            "heading must not snap during active zoom-out to full 3D, got {}",
+            ctrl.heading_deg
+        );
+
+        // Settle zoom completely while continuing to move the mouse: heading must remain paused at 125°
+        for _ in 0..60 {
+            ctrl.step_damping(1.0 / 60.0, false, |_, _| 0.0);
+            ctrl.handle_mouse_move(645.0, 402.0);
+        }
+        assert!(
+            (ctrl.heading_deg - 125.0).abs() < 1e-6,
+            "moving the mouse in full 3D must delay automatic roll/heading zeroing, got {}",
+            ctrl.heading_deg
+        );
+
+        // Now leave the mouse completely untouched past FULL_3D_ROLL_SETTLE_DELAY_S
+        for _ in 0..20 {
+            ctrl.step_damping(1.0 / 60.0, false, |_, _| 0.0);
+        }
+        assert!(
+            (ctrl.heading_deg - 125.0).abs() < 1e-6,
+            "heading should still wait during idle delay ({:.2}s)",
+            ctrl.idle_in_full_3d_s
+        );
+        for _ in 0..20 {
+            ctrl.step_damping(1.0 / 60.0, false, |_, _| 0.0);
+        }
+        assert!(
+            ctrl.heading_deg > 1.0 && ctrl.heading_deg < 125.0,
+            "heading should smoothly ease toward 0° after idle delay, got {}",
+            ctrl.heading_deg
+        );
+
+        // Moving the mouse pauses the settle immediately
+        let paused_h = ctrl.heading_deg;
+        ctrl.handle_mouse_move(650.0, 405.0);
+        ctrl.step_damping(1.0 / 60.0, false, |_, _| 0.0);
+        assert!(
+            (ctrl.heading_deg - paused_h).abs() < 1e-6,
+            "mouse move should immediately pause roll/heading zeroing"
+        );
+
+        // Leaving untouched finishes cleanly at 0°
+        for _ in 0..240 {
+            ctrl.step_damping(1.0 / 60.0, false, |_, _| 0.0);
+        }
+        assert!(
+            ctrl.heading_deg.abs() < 0.05,
+            "heading should settle cleanly to 0°, got {}",
+            ctrl.heading_deg
+        );
+    }
+
+    #[test]
+    fn zoom_in_over_high_terrain_with_nadir_pitch_never_teleports() {
+        let mut ctrl = EarthOrbitController::new();
+        ctrl.set_viewport_size(1280.0, 800.0);
+        ctrl.jump_to(46.0, 7.6, 500.0, 0.0, 0.0);
+        let high_terrain = |_: f64, _: f64| 3_500.0;
+
+        // Snap focus ground height to the 3,500 m plateau first.
+        ctrl.step_damping(1.0 / 60.0, false, high_terrain);
+
+        for _ in 0..40 {
+            ctrl.handle_scroll(-110.0, 960.0, 620.0);
+            for _ in 0..3 {
+                let (prev_lat, prev_lon, prev_r) = (ctrl.lat_deg, ctrl.lon_deg, ctrl.range_m);
+                ctrl.step_damping(1.0 / 60.0, false, high_terrain);
+                let d_north_m = (ctrl.lat_deg - prev_lat).to_radians() * wgs84::A;
+                let d_east_m = (ctrl.lon_deg - prev_lon).to_radians()
+                    * wgs84::A
+                    * prev_lat.to_radians().cos().abs().max(0.15);
+                let shift_m = d_north_m.hypot(d_east_m);
+                let dr = (prev_r - ctrl.range_m).abs();
+                assert!(
+                    shift_m <= dr * 2.0 + 1.0 && shift_m < 400.0,
+                    "zoom over 3500m terrain teleported {shift_m:.1}m in one step (dr={dr:.1}m, range={})",
+                    ctrl.range_m
+                );
+                assert!(ctrl.range_m >= MIN_RANGE_M - 1e-6);
+                assert_eq!(ctrl.tilt_deg, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_in_from_full_3d_near_globe_limb_never_teleports_hundreds_of_km() {
+        let mut ctrl = EarthOrbitController::new();
+        ctrl.set_viewport_size(1280.0, 800.0);
+        ctrl.jump_to(26.0, 16.0, 400_000.0, 0.0, 0.0);
+
+        for _ in 0..20 {
+            ctrl.handle_scroll(-110.0, 1240.0, 40.0);
+            for _ in 0..2 {
+                let (prev_lat, prev_lon, prev_r) = (ctrl.lat_deg, ctrl.lon_deg, ctrl.range_m);
+                ctrl.step_damping(1.0 / 60.0, false, |_, _| 0.0);
+                let d_north_m = (ctrl.lat_deg - prev_lat).to_radians() * wgs84::A;
+                let d_east_m = (ctrl.lon_deg - prev_lon).to_radians()
+                    * wgs84::A
+                    * prev_lat.to_radians().cos().abs().max(0.15);
+                let shift_m = d_north_m.hypot(d_east_m);
+                let dr = (prev_r - ctrl.range_m).abs();
+                assert!(
+                    shift_m <= dr * 1.6 + 1.0,
+                    "full-3D limb zoom jumped {shift_m:.1}m (dr={dr:.1}m, range={})",
+                    ctrl.range_m
+                );
+            }
+        }
     }
 }

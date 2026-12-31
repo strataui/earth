@@ -946,6 +946,101 @@ impl EarthView {
         self.state.borrow().viewport.raycast_terrain(x, y)
     }
 
+    /// Unprojects component-local pixel `(x, y)` to a world-space [`crate::raycast::Ray3D`].
+    pub fn screen_to_ray(&self, x: f64, y: f64) -> Option<crate::raycast::Ray3D> {
+        self.state.borrow().viewport.screen_to_ray(x, y)
+    }
+
+    /// Projects a geodetic or ECEF world point to component-local screen coordinates.
+    pub fn world_to_screen(
+        &self,
+        point: impl Into<crate::raycast::WorldPoint>,
+    ) -> Option<crate::raycast::ProjectedScreenPoint> {
+        self.state.borrow().viewport.world_to_screen(point)
+    }
+
+    /// Raycasts `(x, y)` against a constant-elevation surface `alt_msl_m` (metres MSL).
+    pub fn raycast_elevation_plane(
+        &self,
+        x: f64,
+        y: f64,
+        alt_msl_m: f64,
+    ) -> Option<EarthRayHit> {
+        self.state
+            .borrow()
+            .viewport
+            .raycast_elevation_plane(x, y, alt_msl_m)
+    }
+
+    /// Raycasts `(x, y)` against the horizontal local tangent plane passing through `origin_geodetic`.
+    pub fn raycast_tangent_plane(
+        &self,
+        x: f64,
+        y: f64,
+        origin_geodetic: crate::geodesy::Geodetic,
+    ) -> Option<EarthRayHit> {
+        self.state
+            .borrow()
+            .viewport
+            .raycast_tangent_plane(x, y, origin_geodetic)
+    }
+
+    /// Raycasts `(x, y)` against matching scene objects/assemblies/markers/polylines sorted by distance.
+    pub fn raycast_objects(
+        &self,
+        x: f64,
+        y: f64,
+        filter: &crate::raycast::RaycastFilter,
+    ) -> Vec<crate::raycast::ObjectRayHit> {
+        self.state.borrow().viewport.raycast_objects(x, y, filter)
+    }
+
+    /// Raycasts `(x, y)` against both matching scene objects and terrain sorted by distance.
+    pub fn raycast_all(
+        &self,
+        x: f64,
+        y: f64,
+        filter: &crate::raycast::RaycastFilter,
+    ) -> Vec<crate::raycast::SceneRayHit> {
+        self.state.borrow().viewport.raycast_all(x, y, filter)
+    }
+
+    /// Computes signed vertical Z/altitude drag displacement in metres between two pixels.
+    pub fn vertical_drag_delta_m(
+        &self,
+        start_x: f64,
+        start_y: f64,
+        end_x: f64,
+        end_y: f64,
+        origin_geodetic: crate::geodesy::Geodetic,
+    ) -> Option<f64> {
+        self.state.borrow().viewport.vertical_drag_delta_m(
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            origin_geodetic,
+        )
+    }
+
+    /// Computes horizontal tangent-plane drag displacement between two pixels.
+    pub fn horizontal_plane_drag_delta(
+        &self,
+        start_x: f64,
+        start_y: f64,
+        end_x: f64,
+        end_y: f64,
+        origin_geodetic: crate::geodesy::Geodetic,
+    ) -> Option<crate::raycast::PlaneDragDelta> {
+        self.state.borrow().viewport.horizontal_plane_drag_delta(
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            origin_geodetic,
+        )
+    }
+
     /// Borrows the geodetic [`EarthWorld`] read-only.
     pub fn world<R>(&self, f: impl FnOnce(&EarthWorld) -> R) -> R {
         self.state.borrow().viewport.world(f)
