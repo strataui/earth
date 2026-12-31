@@ -444,11 +444,24 @@ fn plugin_has_no_widget_or_shell_dependency() {
         );
     }
     // And no source file may shell out.
-    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).expect("src dir") {
-        let path = entry.expect("dir entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
         }
+    }
+    let mut files = Vec::new();
+    collect_rs_files(
+        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
+        &mut files,
+    );
+    files.sort();
+    assert!(!files.is_empty(), "expected .rs files under src/");
+    for path in files {
         let source = std::fs::read_to_string(&path).expect("source");
         for banned in ["std::process::Command", "Command::new", "egui::"] {
             assert!(

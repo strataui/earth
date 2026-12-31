@@ -1,1 +1,3 @@
-include!("../main.rs");
+fn main() -> Result<(), String> {
+    earth_preview::run()
+}

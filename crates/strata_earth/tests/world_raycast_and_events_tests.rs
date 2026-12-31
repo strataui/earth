@@ -351,26 +351,47 @@ fn raycast_respects_dem_relief_heightmap_toggle_planet_limb_2d_map_and_pickable_
 fn library_crate_contains_zero_hardcoded_zoom_keybinds() {
     // Architectural guard: K / L zoom keybinds must live 100% in example/application code,
     // never inside `strata_earth`'s controller, widget, or scene modules.
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read source directory") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
     for rel in [
-        "src/controller.rs",
-        "src/widget.rs",
-        "src/scene.rs",
-        "src/worker.rs",
+        "src/controller",
+        "src/widget",
+        "src/scene",
+        "src/worker",
     ] {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
-        let src = std::fs::read_to_string(&path).expect("read source file");
-        for forbidden in [
-            "KeyK",
-            "KeyL",
-            "KEY_ZOOM_LN_PER_SEC",
-            "zoom_in_held",
-            "zoom_out_held",
-        ] {
-            assert!(
-                !src.contains(forbidden),
-                "{} must not contain hardcoded zoom keybind symbol `{forbidden}`",
-                path.display()
-            );
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let mut files = Vec::new();
+        collect_rs_files(&dir, &mut files);
+        files.sort();
+        assert!(
+            !files.is_empty(),
+            "expected at least one .rs source file under {}",
+            dir.display()
+        );
+        for path in files {
+            let src = std::fs::read_to_string(&path).expect("read source file");
+            for forbidden in [
+                "KeyK",
+                "KeyL",
+                "KEY_ZOOM_LN_PER_SEC",
+                "zoom_in_held",
+                "zoom_out_held",
+            ] {
+                assert!(
+                    !src.contains(forbidden),
+                    "{} must not contain hardcoded zoom keybind symbol `{forbidden}`",
+                    path.display()
+                );
+            }
         }
     }
 }
